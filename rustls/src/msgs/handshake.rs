@@ -287,8 +287,10 @@ impl TlsListElement for KeyShareEntry {
 /// RFC 9846: `ProtocolVersion versions<2..254>;`
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SupportedProtocolVersions {
+    pub(crate) grease: Option<ProtocolVersion>,
     pub(crate) tls13: bool,
     pub(crate) tls12: bool,
+    pub(crate) legacy_tls10_11: bool,
 }
 
 impl SupportedProtocolVersions {
@@ -311,11 +313,18 @@ impl SupportedProtocolVersions {
 impl Codec<'_> for SupportedProtocolVersions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
+        if let Some(grease) = self.grease {
+            grease.encode(inner.buf);
+        }
         if self.tls13 {
             ProtocolVersion::TLSv1_3.encode(inner.buf);
         }
         if self.tls12 {
             ProtocolVersion::TLSv1_2.encode(inner.buf);
+        }
+        if self.legacy_tls10_11 {
+            ProtocolVersion::TLSv1_1.encode(inner.buf);
+            ProtocolVersion::TLSv1_0.encode(inner.buf);
         }
     }
 
@@ -331,7 +340,12 @@ impl Codec<'_> for SupportedProtocolVersions {
             };
         }
 
-        Ok(Self { tls13, tls12 })
+        Ok(Self {
+            grease: None,
+            tls13,
+            tls12,
+            legacy_tls10_11: false,
+        })
     }
 }
 

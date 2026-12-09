@@ -5,6 +5,7 @@ use core::ops::{Deref, DerefMut, Range};
 
 use pki_types::{DnsName, FipsStatus};
 
+use crate::enums::ContentType;
 use crate::client::EchStatus;
 use crate::conn::{DataKind, Exporter, KeyingMaterialExporter, ReceivePath, SendOutput, SendPath};
 use crate::crypto::cipher::{EncodableVersion, Payload};
@@ -295,6 +296,13 @@ pub(crate) trait Output<'m> {
 
     fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) -> Result<(), Error>;
 
+    fn send_shaped(
+        &mut self,
+        content: &[u8],
+        inner: ContentType,
+        record_len: usize,
+    ) -> Result<(), Error>;
+
     fn quic(&mut self) -> Option<&mut dyn QuicOutput> {
         None
     }
@@ -435,6 +443,38 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
         hs.encode(&mut self.body);
         self.transcript
             .add(&self.body[start_len..]);
+    }
+
+    /// Send the flight with the record layout of a REALITY target: one record
+    /// per message, or one for all when the target coalesced them.
+    pub(crate) fn finish_shaped(
+        self,
+        record_lens: &[usize; 4],
+        output: &mut dyn Output<'_>,
+    ) -> Result<(), Error> {
+        if record_lens[0] > 512 {
+            return output.send_shaped(&self.body, ContentType::Handshake, record_lens[0]);
+        }
+        let mut rest = self.body.as_slice();
+        while rest.len() >= 4 {
+            let length = 4 + usize::from(rest[1]) * 65_536
+                + usize::from(rest[2]) * 256
+                + usize::from(rest[3]);
+            // EncryptedExtensions, Certificate, CertificateVerify, Finished.
+            let index = match rest[0] {
+                8 => 0,
+                11 => 1,
+                15 => 2,
+                20 => 3,
+                _ => return Err(Error::Unreachable("unexpected REALITY flight message")),
+            };
+            let (message, tail) = rest
+                .split_at_checked(length)
+                .ok_or(Error::Unreachable("truncated REALITY flight message"))?;
+            output.send_shaped(message, ContentType::Handshake, record_lens[index])?;
+            rest = tail;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(self, output: &mut dyn Output<'_>) -> Result<(), Error> {

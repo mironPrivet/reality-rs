@@ -192,26 +192,61 @@ pub struct ClientConfig {
     pub(super) ech_mode: Option<EchMode>,
 }
 
-/// A conservative browser ClientHello profile.
+/// A browser ClientHello profile.
+///
+/// Default profiles (`Chrome`, `Firefox`, `Safari`, `Edge`) represent the latest
+/// browser captures with `X25519MLKEM768`. Older Xray/uTLS profiles (including
+/// pre-ML-KEM profiles) are only selected when explicitly configured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClientHelloProfile {
     /// Use the provider and verifier defaults.
     #[default]
     Default,
-    /// Current Chrome-like ordering.
+    /// Chrome 156 (distinct GREASE, permuted extensions, ALPS 0x44cd, ML-DSA sig_algs, GREASE ECH 176B).
     Chrome,
-    /// Current Firefox-like ordering.
+    /// Firefox 161 (3 key shares, session_ticket, delegated credentials, GREASE ECH 240B, record size limit).
     Firefox,
-    /// Current Safari-like ordering.
+    /// iOS 18.7 / Safari 27.2 (Apple 0x1302/0x1303/0x1301 order, distinct GREASE, X25519MLKEM768, Zlib).
     Safari,
+    /// Chromium/Edge 156 (distinct GREASE, permuted extensions, ALPS 0x44cd, ML-DSA sig_algs, GREASE ECH 176B).
+    Edge,
+    /// Xray uTLS Chrome 133 (ML-KEM, ML-DSA sig_algs without GREASE, ALPS 0x44cd, permuted extensions).
+    XrayChrome,
+    /// Xray uTLS Firefox 148 (ML-KEM, 9 suites, no session_ticket, ffdhe2048/3072, GREASE ECH 239B).
+    XrayFirefox,
+    /// Legacy Xray uTLS Chrome 120 (no ML-KEM, classic sig_algs, permuted extensions).
+    Chrome120,
+    /// Legacy Xray uTLS Firefox 120 (no ML-KEM, 17 suites, session_ticket, ffdhe2048/3072, GREASE ECH 239B).
+    Firefox120,
+    /// Legacy Xray uTLS Safari 16.0 (no ML-KEM, Apple 0x1301/0x1302/0x1303 order, Zlib).
+    Safari16,
+    /// Legacy Xray uTLS iOS 14 (no ML-KEM, Apple 0x1301/0x1302/0x1303 order, no compress_certificate).
+    Ios14,
+    /// Legacy Xray uTLS Edge 85 / 106 / 360 / QQ (no ML-KEM, unshuffled extensions, no ALPS / ECH).
+    Edge85,
 }
 
 impl ClientHelloProfile {
+    /// Whether this profile offers post-quantum `X25519MLKEM768`.
+    /// Legacy pre-PQ Xray profiles return `false` and use classical X25519 only.
+    pub const fn offers_mlkem(self) -> bool {
+        matches!(
+            self,
+            Self::Default
+                | Self::Chrome
+                | Self::Firefox
+                | Self::Safari
+                | Self::Edge
+                | Self::XrayChrome
+                | Self::XrayFirefox
+        )
+    }
+
     pub(crate) fn cipher_suites(self) -> &'static [CipherSuite] {
         match self {
             Self::Default => &[],
-            Self::Chrome | Self::Safari => &[
+            Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 | Self::Edge85 => &[
                 CipherSuite::TLS13_AES_128_GCM_SHA256,
                 CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
@@ -222,16 +257,38 @@ impl ClientHelloProfile {
                 CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
             ],
-            Self::Firefox => &[
+            Self::Safari => &[
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            Self::Safari16 | Self::Ios14 => &[
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            Self::Firefox | Self::XrayFirefox | Self::Firefox120 => &[
                 CipherSuite::TLS13_AES_128_GCM_SHA256,
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
                 CipherSuite::TLS13_AES_256_GCM_SHA384,
                 CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
                 CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
                 CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
             ],
         }
     }
@@ -239,32 +296,69 @@ impl ClientHelloProfile {
     pub(crate) fn named_groups(self) -> &'static [NamedGroup] {
         match self {
             Self::Default => &[],
-            Self::Chrome => &[NamedGroup::X25519, NamedGroup::secp256r1],
-            Self::Firefox => &[
+            // The hybrid group must be listed: its key share is sent.
+            Self::Chrome | Self::Firefox | Self::Edge | Self::XrayChrome | Self::XrayFirefox => &[
+                NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1,
             ],
-            Self::Safari => &[NamedGroup::X25519, NamedGroup::secp256r1],
+            Self::Safari => &[
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+                NamedGroup::secp521r1,
+            ],
+            Self::Chrome120 | Self::Firefox120 | Self::Edge85 => &[
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ],
+            Self::Safari16 | Self::Ios14 => &[
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+                NamedGroup::secp521r1,
+            ],
         }
     }
 
     pub(crate) fn signature_schemes(self) -> &'static [SignatureScheme] {
         match self {
             Self::Default => &[],
-            Self::Chrome | Self::Safari => &[
+            Self::Firefox | Self::XrayFirefox | Self::Firefox120 => &[
                 SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::RSA_PSS_SHA256,
                 SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::ECDSA_NISTP521_SHA512,
+                SignatureScheme::RSA_PSS_SHA256,
                 SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
                 SignatureScheme::ED25519,
             ],
-            Self::Firefox => &[
+            Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 | Self::Edge85 => &[
                 SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
                 SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
                 SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::ED25519,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA512,
+            ],
+            Self::Safari | Self::Safari16 | Self::Ios14 => &[
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA512,
+                SignatureScheme::ECDSA_NISTP521_SHA512,
             ],
         }
     }
@@ -272,48 +366,124 @@ impl ClientHelloProfile {
     pub(crate) fn extension_order(self) -> &'static [crate::msgs::ExtensionType] {
         use crate::msgs::ExtensionType;
         match self {
-            Self::Default => &[],
-            Self::Chrome => &[
-                ExtensionType::ServerName,
+            // Chrome 106+ / Edge 136+ permute middle extensions per connection,
+            // framed by head GREASE and tail GREASE.
+            Self::Default | Self::Chrome | Self::Edge | Self::XrayChrome | Self::Chrome120 => &[],
+            Self::Edge85 => &[
                 ExtensionType::GREASE,
+                ExtensionType::ServerName,
                 ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
                 ExtensionType::EllipticCurves,
                 ExtensionType::ECPointFormats,
-                ExtensionType::SignatureAlgorithms,
+                ExtensionType::SessionTicket,
                 ExtensionType::ALProtocolNegotiation,
                 ExtensionType::StatusRequest,
-                ExtensionType::SupportedVersions,
-                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::SCT,
                 ExtensionType::KeyShare,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::SupportedVersions,
+                ExtensionType::CompressCertificate,
+                ExtensionType::GREASE_TAIL,
             ],
             Self::Firefox => &[
                 ExtensionType::ServerName,
-                ExtensionType::GREASE,
+                ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
+                ExtensionType::EllipticCurves,
+                ExtensionType::ECPointFormats,
+                ExtensionType::SessionTicket,
+                ExtensionType::ALProtocolNegotiation,
                 ExtensionType::StatusRequest,
-                ExtensionType::EllipticCurves,
-                ExtensionType::ECPointFormats,
-                ExtensionType::SignatureAlgorithms,
-                ExtensionType::ALProtocolNegotiation,
-                ExtensionType::SupportedVersions,
-                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::DelegatedCredentials,
+                ExtensionType::SCT,
                 ExtensionType::KeyShare,
+                ExtensionType::SupportedVersions,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::RecordSizeLimit,
+                ExtensionType::CompressCertificate,
             ],
-            Self::Safari => &[
+            Self::Firefox120 => &[
                 ExtensionType::ServerName,
-                ExtensionType::GREASE,
+                ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
                 ExtensionType::EllipticCurves,
                 ExtensionType::ECPointFormats,
-                ExtensionType::SignatureAlgorithms,
+                ExtensionType::SessionTicket,
                 ExtensionType::ALProtocolNegotiation,
-                ExtensionType::SupportedVersions,
-                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::StatusRequest,
+                ExtensionType::DelegatedCredentials,
                 ExtensionType::KeyShare,
+                ExtensionType::SupportedVersions,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::RecordSizeLimit,
+                ExtensionType::CompressCertificate,
+            ],
+            Self::XrayFirefox => &[
+                ExtensionType::ServerName,
+                ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
+                ExtensionType::EllipticCurves,
+                ExtensionType::ECPointFormats,
+                ExtensionType::ALProtocolNegotiation,
+                ExtensionType::StatusRequest,
+                ExtensionType::DelegatedCredentials,
+                ExtensionType::SCT,
+                ExtensionType::KeyShare,
+                ExtensionType::SupportedVersions,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::RecordSizeLimit,
+                ExtensionType::CompressCertificate,
+            ],
+            Self::Safari | Self::Safari16 => &[
+                ExtensionType::GREASE,
+                ExtensionType::ServerName,
+                ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
+                ExtensionType::EllipticCurves,
+                ExtensionType::ECPointFormats,
+                ExtensionType::ALProtocolNegotiation,
+                ExtensionType::StatusRequest,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::SCT,
+                ExtensionType::KeyShare,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::SupportedVersions,
+                ExtensionType::CompressCertificate,
+                ExtensionType::GREASE_TAIL,
+            ],
+            Self::Ios14 => &[
+                ExtensionType::GREASE,
+                ExtensionType::ServerName,
+                ExtensionType::ExtendedMainSecret,
+                ExtensionType::RenegotiationInfo,
+                ExtensionType::EllipticCurves,
+                ExtensionType::ECPointFormats,
+                ExtensionType::ALProtocolNegotiation,
+                ExtensionType::StatusRequest,
+                ExtensionType::SignatureAlgorithms,
+                ExtensionType::SCT,
+                ExtensionType::KeyShare,
+                ExtensionType::PSKKeyExchangeModes,
+                ExtensionType::SupportedVersions,
+                ExtensionType::GREASE_TAIL,
             ],
         }
     }
 
     pub(crate) fn uses_grease(self) -> bool {
-        !matches!(self, Self::Default)
+        !matches!(
+            self,
+            Self::Default | Self::Firefox | Self::XrayFirefox | Self::Firefox120
+        )
+    }
+
+    pub(crate) fn sends_renegotiation_info(self) -> bool {
+        self != Self::Default
     }
 }
 

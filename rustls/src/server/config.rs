@@ -345,6 +345,20 @@ pub trait ClientHelloVerifier: Debug + Send + Sync + Any {
         Ok(None)
     }
 
+    /// Lets REALITY finish its certificate once the ServerHello is known.
+    ///
+    /// `client_hello` and `server_hello` are the handshake messages as they
+    /// appear on the wire. `None` keeps `certificate` as resolved.
+    fn finish_reality_certificate(
+        &self,
+        _auth_key: &[u8; 32],
+        _certificate: &[u8],
+        _client_hello: &[u8],
+        _server_hello: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+
     /// Include verifier configuration in the server config hash.
     fn hash_config(&self, _h: &mut dyn core::hash::Hasher) {}
 }

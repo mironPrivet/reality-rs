@@ -28,6 +28,17 @@ pub struct RealityClientHelloProbe {
     raw_client_hello: Vec<u8>,
     x25519_key_share: Vec<u8>,
     server_name: Option<String>,
+    first_alpn: Option<Vec<u8>>,
+}
+
+/// Record sizes of a REALITY target's handshake, which the server reproduces.
+#[derive(Clone, Debug)]
+pub struct RealityRecordShape {
+    /// Wire lengths of EncryptedExtensions, Certificate, CertificateVerify and
+    /// Finished. A first value above 512 means the target sent them as one.
+    pub encrypted: [usize; 4],
+    /// Length of a ticket record already seen after Finished, or zero.
+    pub ticket: usize,
 }
 
 /// The protocol-level outcome after trying to obtain the SNI target's ServerHello.
@@ -99,6 +110,7 @@ impl RealityClientHelloProbe {
                         raw_client_hello: parsed.raw_client_hello,
                         x25519_key_share: parsed.x25519_key_share,
                         server_name: parsed.server_name,
+                        first_alpn: parsed.first_alpn,
                     }));
                 }
             }
@@ -135,6 +147,11 @@ impl RealityClientHelloProbe {
     /// Returns the X25519 key share, if one was offered.
     pub fn x25519_key_share(&self) -> &[u8] {
         &self.x25519_key_share
+    }
+
+    /// Returns the first ALPN protocol the client offered, if any.
+    pub fn first_alpn(&self) -> Option<&[u8]> {
+        self.first_alpn.as_deref()
     }
 
     /// Returns the normalized SNI, if present.
@@ -232,6 +249,7 @@ struct ParsedRealityClientHello {
     raw_client_hello: Vec<u8>,
     x25519_key_share: Vec<u8>,
     server_name: Option<String>,
+    first_alpn: Option<Vec<u8>>,
 }
 
 fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello, Error> {
@@ -281,6 +299,8 @@ fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello, 
     let mut extension_offset = 0;
     let mut server_name = None;
     let mut x25519_key_share = None;
+    let mut hybrid_share = None;
+    let mut first_alpn = None;
     while extension_offset < extensions.len() {
         let ext_type = reality_read_u16(extensions, &mut extension_offset, "extension type")?;
         let ext_len = reality_read_u16(extensions, &mut extension_offset, "extension length")?;
@@ -289,7 +309,14 @@ fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello, 
         if ext_type == 0x0000 {
             server_name = parse_reality_server_name(extension)?;
         } else if ext_type == 0x0033 {
-            x25519_key_share = parse_reality_x25519_key_share(extension)?;
+            x25519_key_share = parse_reality_key_share(extension, 0x001d)?;
+            hybrid_share = parse_reality_key_share(extension, 0x11ec)?;
+        } else if ext_type == 0x0010 {
+            // ProtocolNameList length, then the first length-prefixed name.
+            first_alpn = extension
+                .get(2)
+                .and_then(|&length| extension.get(3..3 + usize::from(length)))
+                .map(<[u8]>::to_vec);
         }
     }
 
@@ -304,8 +331,13 @@ fn parse_reality_client_hello(bytes: &[u8]) -> Result<ParsedRealityClientHello, 
         random,
         session_id,
         raw_client_hello,
-        x25519_key_share: x25519_key_share.unwrap_or_default(),
+        // As Go REALITY did: a client without a plain X25519 share may still
+        // authenticate with the X25519 half of X25519MLKEM768.
+        x25519_key_share: x25519_key_share
+            .or_else(|| hybrid_x25519(hybrid_share?.as_slice()))
+            .unwrap_or_default(),
         server_name,
+        first_alpn,
     })
 }
 
@@ -351,7 +383,12 @@ fn parse_reality_server_name(extension: &[u8]) -> Result<Option<String>, Error> 
     Ok(None)
 }
 
-fn parse_reality_x25519_key_share(extension: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+/// The trailing X25519 public key of an X25519MLKEM768 client share.
+fn hybrid_x25519(share: &[u8]) -> Option<Vec<u8>> {
+    (share.len() == 1184 + 32).then(|| share[1184..].to_vec())
+}
+
+fn parse_reality_key_share(extension: &[u8], wanted: usize) -> Result<Option<Vec<u8>>, Error> {
     let mut offset = 0;
     let shares_len = reality_read_u16(extension, &mut offset, "key share list length")?;
     let shares = reality_take_bytes(extension, &mut offset, shares_len, "key share list")?;
@@ -360,7 +397,7 @@ fn parse_reality_x25519_key_share(extension: &[u8]) -> Result<Option<Vec<u8>>, E
         let group = reality_read_u16(shares, &mut share_offset, "key share group")?;
         let share_len = reality_read_u16(shares, &mut share_offset, "key share length")?;
         let share = reality_take_bytes(shares, &mut share_offset, share_len, "key share")?;
-        if group == 0x001d {
+        if group == wanted {
             return Ok(Some(share.to_vec()));
         }
     }
@@ -440,6 +477,16 @@ impl<'a> RealityClientHello<'a> {
     /// Returns a pre-encoded client hello with the session ID bytes zeroed in place.
     pub fn raw_client_hello(&self) -> Option<&[u8]> {
         self.raw_client_hello.as_deref()
+    }
+
+    /// The X25519 public key REALITY authenticates with: the plain share, or
+    /// else the X25519 half of an X25519MLKEM768 share.
+    pub fn x25519_public_key(&self) -> Option<&[u8]> {
+        if let Some(share) = self.key_share(NamedGroup::X25519) {
+            return Some(share);
+        }
+        let hybrid = self.key_share(NamedGroup::X25519MLKEM768)?;
+        (hybrid.len() == 1184 + 32).then(|| &hybrid[1184..])
     }
 
     /// Returns the offered key share for the requested group, if present.

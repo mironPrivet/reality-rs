@@ -126,7 +126,25 @@ impl<Side: SideData> Connection<Side, Tcp> {
         MessageHandler::new(input, tls, self)
     }
 
-    /// Writes the application data from `plaintext` into TLS records and appends them to `tls`.
+    /// Append an empty application-data record of exactly `record_len` bytes,
+    /// as a REALITY target does after its handshake. The peer discards it.
+    pub fn send_reality_padding(
+        &mut self,
+        record_len: usize,
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        if let Err(err) = &self.state {
+            return Err(err.clone());
+        }
+        self.common.send.send_shaped(
+            &[],
+            crate::enums::ContentType::ApplicationData,
+            record_len,
+            tls,
+        )
+    }
+
+        /// Writes the application data from `plaintext` into TLS records and appends them to `tls`.
     ///
     /// Any data appended to `tls` should be sent to the peer.
     ///
@@ -714,6 +732,17 @@ impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {
                 .send
                 .send_msg(m, must_encrypt, self.tls),
         }
+    }
+
+    fn send_shaped(
+        &mut self,
+        content: &[u8],
+        inner: crate::enums::ContentType,
+        record_len: usize,
+    ) -> Result<(), Error> {
+        self.common
+            .send
+            .send_shaped(content, inner, record_len, self.tls)
     }
 
     fn quic(&mut self) -> Option<&mut dyn QuicOutput> {

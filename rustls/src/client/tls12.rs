@@ -774,6 +774,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
             ocsp_response: &self.ocsp_response,
             now: self.hs.config.current_time()?,
             reality_auth_key: None,
+            reality_hellos: None,
         })
     }
 

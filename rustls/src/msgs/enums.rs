@@ -60,6 +60,8 @@ enum_builder! {
         ClientCertificateType => 0x0013,
         ServerCertificateType => 0x0014,
         Padding => 0x0015,
+        RecordSizeLimit => 0x001c,
+        DelegatedCredentials => 0x0022,
         ExtendedMainSecret => 0x0017,
         CompressCertificate => 0x001b,
         SessionTicket => 0x0023,
@@ -77,6 +79,8 @@ enum_builder! {
         TransportParameters => 0x0039,
         TicketRequest => 0x003a,
         NextProtocolNegotiation => 0x3374,
+        ApplicationSettingsLegacy => 0x4469,
+        ApplicationSettings => 0x44cd,
         ChannelId => 0x754f,
         RenegotiationInfo => 0xff01,
         EncryptedClientHello => 0xfe0d, // https://datatracker.ietf.org/doc/html/rfc9849#section-11.1
@@ -87,6 +91,7 @@ enum_builder! {
 impl ExtensionType {
     /// The reserved GREASE extension value from RFC 8701.
     pub(crate) const GREASE: Self = Self(0x0a0a);
+    pub(crate) const GREASE_TAIL: Self = Self(0x1a1a);
 
     pub(crate) fn is_grease(self) -> bool {
         u16::from(self) & 0x0f0f == 0x0a0a

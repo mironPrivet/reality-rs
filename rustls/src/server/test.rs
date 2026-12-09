@@ -808,8 +808,10 @@ fn minimal_client_hello() -> ClientHelloPayload {
             signature_schemes: Some(vec![SignatureScheme::ECDSA_NISTP256_SHA256]),
             named_groups: Some(vec![NamedGroup::from(0xfe00)]),
             supported_versions: Some(SupportedProtocolVersions {
+                grease: None,
                 tls12: true,
                 tls13: true,
+                legacy_tls10_11: false,
             }),
             key_shares: Some(vec![KeyShareEntry {
                 group: KEY_EXCHANGE_GROUP.name(),

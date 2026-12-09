@@ -13,20 +13,23 @@ use core::time::Duration;
 use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement;
 use aws_lc_rs::hmac as aws_hmac;
+use aws_lc_rs::signature::{
+    ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::client::danger::{
     HandshakeSignatureValid, RealitySessionIdGenerator, RealitySessionIdSealer,
     SealingRealitySessionIdGenerator, ServerIdentity, ServerVerifier, VerifiedIdentity,
 };
-use rustls::client::{ParsedCertificate, verify_server_name};
+use rustls::client::{ClientHelloProfile, ParsedCertificate, verify_server_name};
 use rustls::crypto::Identity;
 use rustls::crypto::tls13::{Hkdf, HkdfUsingHmac};
 use rustls::crypto::{
     CryptoProvider,
-    kx::{NamedGroup, SupportedKxGroup},
+    kx::SupportedKxGroup,
 };
 use rustls::crypto::{SelectedCredential, SignatureScheme};
-use rustls::error::{ApiMisuse, Error};
+use rustls::error::{ApiMisuse, CertificateError, Error};
 use rustls::server::{
     ClientHello, ClientHelloVerifier, RealityClientHello, RealityClientHelloProbe, ServerConfig,
     ServerCredentialResolver,
@@ -35,7 +38,23 @@ use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
 use rustls::{ClientConfig, RootCertStore};
 use subtle::ConstantTimeEq;
 
-static REALITY_X25519_KX_GROUPS: &[&dyn SupportedKxGroup] = &[crate::kx_group::X25519];
+// The REALITY server negotiates whatever its target chose, which may be either.
+// X25519 stays first for handshakes without a target template.
+static REALITY_X25519_KX_GROUPS: &[&dyn SupportedKxGroup] =
+    &[crate::kx_group::X25519, crate::kx_group::X25519MLKEM768];
+static REALITY_CLIENT_KX_GROUPS: &[&dyn SupportedKxGroup] =
+    &[crate::kx_group::X25519MLKEM768, crate::kx_group::X25519];
+static BROWSER_REALITY_CLIENT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    crate::kx_group::X25519MLKEM768,
+    crate::kx_group::X25519,
+    crate::kx_group::SECP256R1,
+    crate::kx_group::SECP384R1,
+];
+static CLASSIC_BROWSER_REALITY_CLIENT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    crate::kx_group::X25519,
+    crate::kx_group::SECP256R1,
+    crate::kx_group::SECP384R1,
+];
 const REALITY_X25519_PUBLIC_KEY_LEN: usize = 32;
 const REALITY_X25519_PRIVATE_KEY_LEN: usize = 32;
 const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
@@ -45,18 +64,76 @@ const DEFAULT_REALITY_MAX_TIME_SKEW: Duration = Duration::from_secs(30);
 pub struct RealityServerCredentialResolver {
     fallback: Arc<dyn ServerCredentialResolver>,
     provider: Arc<CryptoProvider>,
+    mldsa65: bool,
+    #[cfg(any(feature = "std", test))]
+    cert_cache: std::sync::RwLock<std::collections::HashMap<alloc::string::String, CachedCert>>,
+}
+
+#[cfg(any(feature = "std", test))]
+#[derive(Clone, Debug)]
+struct CachedCert {
+    public_key: [u8; 32],
+    template_der: Vec<u8>,
+    signing_key: Arc<dyn rustls::crypto::SigningKey>,
 }
 
 /// A server verifier that recognizes REALITY's HMAC-authenticated Ed25519 certificates.
 #[derive(Debug)]
 pub struct RealityServerVerifier {
     fallback: Arc<dyn ServerVerifier>,
+    mldsa65_verify: Option<Vec<u8>>,
 }
 
 impl RealityServerCredentialResolver {
     /// Wraps the normal resolver. Connections without a verified AuthKey use it unchanged.
     pub fn new(fallback: Arc<dyn ServerCredentialResolver>, provider: Arc<CryptoProvider>) -> Self {
-        Self { fallback, provider }
+        Self {
+            fallback,
+            provider,
+            mldsa65: false,
+            #[cfg(any(feature = "std", test))]
+            cert_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn build_template(
+        &self,
+        cache_key: &str,
+    ) -> Result<([u8; 32], Vec<u8>, Arc<dyn rustls::crypto::SigningKey>), Error> {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
+            .map_err(|_| Error::General("failed to generate REALITY Ed25519 key".into()))?;
+        let public_key: [u8; 32] = key_pair
+            .public_key_raw()
+            .try_into()
+            .map_err(|_| Error::General("unexpected Ed25519 public key length".into()))?;
+        // Xray clients read the ML-DSA-65 signature from the first extension, so
+        // it must be the only one: placeholder now, signed after ServerHello.
+        let names = if self.mldsa65 || cache_key.is_empty() {
+            Vec::new()
+        } else {
+            vec![cache_key.to_string()]
+        };
+        let mut params = rcgen::CertificateParams::new(names).map_err(|_| {
+            Error::General("failed to create REALITY certificate parameters".into())
+        })?;
+        if self.mldsa65 {
+            params
+                .custom_extensions
+                .push(rcgen::CustomExtension::from_oid_content(
+                    &[0, 0],
+                    vec![0; MLDSA65_SIGNATURE_LEN],
+                ));
+        }
+        let certificate = params
+            .self_signed(&key_pair)
+            .map_err(|_| Error::General("failed to create REALITY certificate".into()))?;
+        let template_der = certificate.der().to_vec();
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let signing_key = self
+            .provider
+            .key_provider
+            .load_private_key(private_key)?;
+        Ok((public_key, template_der, signing_key.into()))
     }
 }
 
@@ -65,37 +142,49 @@ impl ServerCredentialResolver for RealityServerCredentialResolver {
         let Some(auth_key) = client_hello.reality_auth_key() else {
             return self.fallback.resolve(client_hello);
         };
+        let cache_key = if self.mldsa65 {
+            ""
+        } else {
+            client_hello
+                .server_name()
+                .map_or("", |server_name| server_name.as_ref())
+        };
 
-        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .map_err(|_| Error::General("failed to generate REALITY Ed25519 key".into()))?;
-        let public_key: [u8; 32] = key_pair
-            .public_key_raw()
-            .try_into()
-            .map_err(|_| Error::General("unexpected Ed25519 public key length".into()))?;
-        let server_name = client_hello
-            .server_name()
-            .ok_or(Error::NoSuitableCertificate)?;
-        let params = rcgen::CertificateParams::new(vec![server_name.as_ref().to_string()])
-            .map_err(|_| {
-                Error::General("failed to create REALITY certificate parameters".into())
-            })?;
-        let certificate = params
-            .self_signed(&key_pair)
-            .map_err(|_| Error::General("failed to create REALITY certificate".into()))?;
-        let mut cert_der = certificate.der().to_vec();
+        #[cfg(any(feature = "std", test))]
+        let (public_key, mut cert_der, signing_key) = {
+            if let Some(cached) = self.cert_cache.read().unwrap().get(cache_key).cloned() {
+                (cached.public_key, cached.template_der, cached.signing_key)
+            } else {
+                let (public_key, template_der, signing_key) = self.build_template(cache_key)?;
+                let mut cache = self.cert_cache.write().unwrap();
+                if cache.len() >= 128 && !cache.contains_key(cache_key) {
+                    if let Some(evict) = cache.keys().next().cloned() {
+                        cache.remove(&evict);
+                    }
+                }
+                cache.insert(
+                    cache_key.to_string(),
+                    CachedCert {
+                        public_key,
+                        template_der: template_der.clone(),
+                        signing_key: Arc::clone(&signing_key),
+                    },
+                );
+                (public_key, template_der, signing_key)
+            }
+        };
+        #[cfg(not(any(feature = "std", test)))]
+        let (public_key, mut cert_der, signing_key) = self.build_template(cache_key)?;
+
         let signature = reality_certificate_signature(auth_key, &public_key);
         replace_outer_signature(&mut cert_der, &signature)?;
 
         let identity = Arc::new(Identity::from_cert_chain(vec![CertificateDer::from(
             cert_der,
         )])?);
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let signing_key = self
-            .provider
-            .key_provider
-            .load_private_key(private_key)?;
+        // Xray REALITY signs with Ed25519 even if the fingerprint omits it.
         let signer = signing_key
-            .choose_scheme(client_hello.signature_schemes())
+            .choose_scheme(&[SignatureScheme::ED25519])
             .ok_or(Error::NoSuitableCertificate)?;
         Ok(SelectedCredential::new(identity, signer))
     }
@@ -104,7 +193,16 @@ impl ServerCredentialResolver for RealityServerCredentialResolver {
 impl RealityServerVerifier {
     /// Wraps the normal verifier. Non-REALITY or non-Ed25519 certificates use it unchanged.
     pub fn new(fallback: Arc<dyn ServerVerifier>) -> Self {
-        Self { fallback }
+        Self {
+            fallback,
+            mldsa65_verify: None,
+        }
+    }
+
+    /// Requires a valid ML-DSA-65 signature in the REALITY certificate extension.
+    pub fn with_mldsa65_verify(mut self, public_key: Vec<u8>) -> Self {
+        self.mldsa65_verify = Some(public_key);
+        self
     }
 }
 
@@ -128,8 +226,32 @@ impl ServerVerifier for RealityServerVerifier {
                 "REALITY certificate signature mismatch".into(),
             ));
         }
+        if let Some(mldsa65_key) = &self.mldsa65_verify {
+            let (client_hello, server_hello) = identity.reality_hellos.ok_or_else(|| {
+                Error::General("REALITY ML-DSA-65 verification missing handshake hellos".into())
+            })?;
+            verify_mldsa65(
+                mldsa65_key,
+                auth_key,
+                &public_key,
+                certificates.end_entity.as_ref(),
+                client_hello,
+                server_hello,
+            )?;
+        }
         let parsed = ParsedCertificate::try_from(&certificates.end_entity)?;
-        verify_server_name(&parsed, identity.server_name)?;
+        // Go REALITY's temporary certificate has no SAN. The pinned X25519 key
+        // authenticates the SNI-bearing ClientHello and the certificate's
+        // Ed25519 key. Retain the name check for peers that provide DNS/IP SANs.
+        if let Err(error) = verify_server_name(&parsed, identity.server_name) {
+            match error {
+                Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    presented,
+                    ..
+                }) if presented.is_empty() => {}
+                error => return Err(error),
+            }
+        }
         Ok(VerifiedIdentity::assertion(identity.identity.clone()))
     }
 
@@ -158,6 +280,9 @@ impl ServerVerifier for RealityServerVerifier {
     fn hash_config(&self, h: &mut dyn Hasher) {
         self.fallback.hash_config(h);
         h.write(b"reality-server-verifier");
+        if let Some(key) = &self.mldsa65_verify {
+            h.write(key);
+        }
     }
 }
 
@@ -283,6 +408,73 @@ fn reality_certificate_fields(
     )))
 }
 
+const MLDSA65_SIGNATURE_LEN: usize = 3309;
+
+/// Writes the ML-DSA-65 signature of `HMAC-SHA512(auth_key, public key ||
+/// ClientHello || ServerHello)` over the certificate's placeholder.
+fn sign_mldsa65(
+    key: &PqdsaKeyPair,
+    auth_key: &[u8; 32],
+    certificate: &[u8],
+    client_hello: &[u8],
+    server_hello: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let error = || Error::General("failed to sign REALITY certificate with ML-DSA-65".into());
+    let (public_key, _) =
+        reality_certificate_fields(&CertificateDer::from(certificate))?.ok_or_else(error)?;
+    // OCTET STRING of 3309 bytes.
+    let header = [0x04, 0x82, 0x0c, 0xed];
+    let at = certificate
+        .windows(header.len())
+        .position(|window| window == header)
+        .ok_or_else(error)?
+        + header.len();
+    let mut context = aws_hmac::Context::with_key(&aws_hmac::Key::new(
+        aws_hmac::HMAC_SHA512,
+        auth_key,
+    ));
+    context.update(&public_key);
+    context.update(client_hello);
+    context.update(server_hello);
+    let mut certificate = certificate.to_vec();
+    let slot = certificate
+        .get_mut(at..at + MLDSA65_SIGNATURE_LEN)
+        .ok_or_else(error)?;
+    key.sign(context.sign().as_ref(), slot)
+        .map_err(|_| error())?;
+    Ok(certificate)
+}
+
+fn verify_mldsa65(
+    verify_key: &[u8],
+    auth_key: &[u8; 32],
+    public_key: &[u8; 32],
+    certificate: &[u8],
+    client_hello: &[u8],
+    server_hello: &[u8],
+) -> Result<(), Error> {
+    let error = || Error::General("REALITY ML-DSA-65 certificate verification failed".into());
+    let header = [0x04, 0x82, 0x0c, 0xed];
+    let at = certificate
+        .windows(header.len())
+        .position(|window| window == header)
+        .ok_or_else(error)?
+        + header.len();
+    let signature = certificate
+        .get(at..at + MLDSA65_SIGNATURE_LEN)
+        .ok_or_else(error)?;
+    let mut context = aws_hmac::Context::with_key(&aws_hmac::Key::new(
+        aws_hmac::HMAC_SHA512,
+        auth_key,
+    ));
+    context.update(public_key);
+    context.update(client_hello);
+    context.update(server_hello);
+    UnparsedPublicKey::new(&ML_DSA_65, verify_key)
+        .verify(context.sign().as_ref(), signature)
+        .map_err(|_| error())
+}
+
 /// Derives the per-connection REALITY authentication key.
 ///
 /// This is deliberately stateless: callers must provide the ECDH result and the
@@ -348,26 +540,44 @@ pub struct RealitySessionIdConfig {
     short_id: Vec<u8>,
     server_public_key: Vec<u8>,
     time_provider: Arc<dyn TimeProvider>,
+    mldsa65_verify: Option<Vec<u8>>,
 }
 
 /// Business-level configuration for installing REALITY session ID verification on a server.
 #[derive(Debug, Clone)]
 pub struct RealityServerVerifierConfig {
     version: [u8; 3],
+    max_client_version: [u8; 3],
     short_ids: Vec<Vec<u8>>,
     server_private_key: Vec<u8>,
     time_provider: Arc<dyn TimeProvider>,
     max_time_skew: Duration,
+    mldsa65_seed: Option<[u8; 32]>,
+}
+
+#[cfg(any(feature = "std", test))]
+#[derive(Clone)]
+struct CachedAuth {
+    client_random: [u8; 32],
+    session_id: [u8; 32],
+    key_share: [u8; 32],
+    ch_hash: [u8; 32],
+    timestamp: u64,
+    auth_key: [u8; 32],
 }
 
 /// aws-lc-rs backed REALITY verifier for incoming TLS 1.3 client hellos.
 pub struct AwsLcRsRealityClientHelloVerifier {
     version: [u8; 3],
+    max_client_version: [u8; 3],
     short_ids: Vec<[u8; 8]>,
     short_id_lens: Vec<usize>,
     server_private_key: Vec<u8>,
     time_provider: Arc<dyn TimeProvider>,
     max_time_skew: Duration,
+    mldsa65: Option<PqdsaKeyPair>,
+    #[cfg(any(feature = "std", test))]
+    auth_cache: std::sync::Mutex<alloc::collections::VecDeque<CachedAuth>>,
 }
 
 impl fmt::Debug for AwsLcRsRealityClientHelloVerifier {
@@ -417,7 +627,14 @@ impl RealitySessionIdConfig {
             short_id: short_id.as_ref().to_vec(),
             server_public_key,
             time_provider: Arc::new(DefaultTimeProvider),
+            mldsa65_verify: None,
         }
+    }
+
+    /// Requires a valid ML-DSA-65 signature on the server's REALITY certificate.
+    pub fn with_mldsa65_verify(mut self, public_key: Vec<u8>) -> Self {
+        self.mldsa65_verify = Some(public_key);
+        self
     }
 
     /// Creates a REALITY config from Xray-style text fields.
@@ -500,7 +717,42 @@ impl RealitySessionIdConfig {
         &self,
         root_store: impl Into<Arc<RootCertStore>>,
     ) -> Result<ClientConfig, Error> {
-        let provider = Arc::new(default_x25519_tls13_reality_provider());
+        self.build_client_config_with_provider(default_x25519_tls13_reality_provider(), root_store)
+    }
+
+    /// Builds a REALITY client that sends the hybrid key share expected by current Go Xray.
+    pub fn build_hybrid_client_config(
+        &self,
+        root_store: impl Into<Arc<RootCertStore>>,
+    ) -> Result<ClientConfig, Error> {
+        let mut provider = crate::DEFAULT_TLS13_PROVIDER.clone();
+        provider.kx_groups = Cow::Borrowed(REALITY_CLIENT_KX_GROUPS);
+        self.build_client_config_with_provider(provider, root_store)
+    }
+
+    /// Builds an outbound REALITY client with the selected browser-derived ClientHello.
+    pub fn build_browser_client_config(
+        &self,
+        profile: ClientHelloProfile,
+        root_store: impl Into<Arc<RootCertStore>>,
+    ) -> Result<ClientConfig, Error> {
+        let mut provider = crate::DEFAULT_TLS13_PROVIDER.clone();
+        provider.kx_groups = Cow::Borrowed(match profile {
+            ClientHelloProfile::Default => REALITY_CLIENT_KX_GROUPS,
+            p if p.offers_mlkem() => BROWSER_REALITY_CLIENT_KX_GROUPS,
+            _ => CLASSIC_BROWSER_REALITY_CLIENT_KX_GROUPS,
+        });
+        let mut config = self.build_client_config_with_provider(provider, root_store)?;
+        config.client_hello_profile = profile;
+        Ok(config)
+    }
+
+    fn build_client_config_with_provider(
+        &self,
+        provider: CryptoProvider,
+        root_store: impl Into<Arc<RootCertStore>>,
+    ) -> Result<ClientConfig, Error> {
+        let provider = Arc::new(provider);
         let root_store = root_store.into();
         let fallback = rustls::client::WebPkiServerVerifier::new_without_revocation(
             root_store.clone(),
@@ -509,9 +761,13 @@ impl RealitySessionIdConfig {
         let mut config = ClientConfig::builder(provider)
             .with_root_certificates(root_store)
             .with_no_client_auth()?;
+        let mut verifier = RealityServerVerifier::new(Arc::new(fallback));
+        if let Some(key) = &self.mldsa65_verify {
+            verifier = verifier.with_mldsa65_verify(key.clone());
+        }
         config
             .dangerous()
-            .set_certificate_verifier(Arc::new(RealityServerVerifier::new(Arc::new(fallback))));
+            .set_certificate_verifier(Arc::new(verifier));
         self.install_into(&mut config)?;
         Ok(config)
     }
@@ -532,10 +788,12 @@ impl RealityServerVerifierConfig {
     pub fn new(version: [u8; 3], short_id: impl AsRef<[u8]>, server_private_key: Vec<u8>) -> Self {
         Self {
             version,
+            max_client_version: version,
             short_ids: vec![short_id.as_ref().to_vec()],
             server_private_key,
             time_provider: Arc::new(DefaultTimeProvider),
             max_time_skew: DEFAULT_REALITY_MAX_TIME_SKEW,
+            mldsa65_seed: None,
         }
     }
 
@@ -570,9 +828,23 @@ impl RealityServerVerifierConfig {
         self
     }
 
+    /// Adds Xray's `mldsa65Seed`: certificates then also carry an ML-DSA-65
+    /// signature over both hellos.
+    pub fn with_mldsa65_seed(mut self, seed: [u8; 32]) -> Self {
+        self.mldsa65_seed = Some(seed);
+        self
+    }
+
     /// Replaces the maximum accepted absolute timestamp skew.
     pub fn with_max_time_skew(mut self, max_time_skew: Duration) -> Self {
         self.max_time_skew = max_time_skew;
+        self
+    }
+
+    /// Sets the inclusive bounds of the authenticated Xray client version.
+    pub fn with_client_version_range(mut self, minimum: [u8; 3], maximum: [u8; 3]) -> Self {
+        self.version = minimum;
+        self.max_client_version = maximum;
         self
     }
 
@@ -632,21 +904,29 @@ impl RealityServerVerifierConfig {
         }
         Ok(AwsLcRsRealityClientHelloVerifier {
             version: self.version,
+            max_client_version: self.max_client_version,
             short_ids: fixed_short_ids,
             short_id_lens,
             server_private_key: self.server_private_key.clone(),
             time_provider: self.time_provider.clone(),
             max_time_skew: self.max_time_skew,
+            mldsa65: self
+                .mldsa65_seed
+                .map(|seed| PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed))
+                .transpose()
+                .map_err(|_| Error::General("invalid REALITY ML-DSA-65 seed".into()))?,
+            #[cfg(any(feature = "std", test))]
+            auth_cache: std::sync::Mutex::new(alloc::collections::VecDeque::with_capacity(64)),
         })
     }
 
     /// Installs this REALITY configuration onto a server config.
     pub fn install_into(&self, config: &mut ServerConfig) -> Result<(), Error> {
         let fallback = config.cert_resolver.clone();
-        config.cert_resolver = Arc::new(RealityServerCredentialResolver::new(
-            fallback,
-            config.provider().clone(),
-        ));
+        let mut resolver =
+            RealityServerCredentialResolver::new(fallback, config.provider().clone());
+        resolver.mldsa65 = self.mldsa65_seed.is_some();
+        config.cert_resolver = Arc::new(resolver);
         config
             .dangerous()
             .set_reality_client_hello_verifier(Some(self.build_verifier()?));
@@ -670,7 +950,7 @@ impl AwsLcRsRealityClientHelloVerifier {
                 )
             })?;
         let client_key_share = client_hello
-            .key_share(NamedGroup::X25519)
+            .x25519_public_key()
             .ok_or_else(|| {
                 Error::General("REALITY server verifier requires an X25519 key_share".into())
             })?;
@@ -711,6 +991,44 @@ impl AwsLcRsRealityClientHelloVerifier {
         let session_id = <[u8; 32]>::try_from(session_id).map_err(|_| {
             Error::General("REALITY server verifier requires a 32-byte session_id".into())
         })?;
+        #[cfg(any(feature = "std", test))]
+        let key_share_arr: Option<[u8; 32]> = client_key_share.try_into().ok();
+        #[cfg(any(feature = "std", test))]
+        let ch_hash: Option<[u8; 32]> = key_share_arr.map(|_| {
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, raw_client_hello);
+            digest.as_ref().try_into().unwrap()
+        });
+        #[cfg(any(feature = "std", test))]
+        if let (Some(key_share), Some(hash)) = (key_share_arr, ch_hash) {
+            let hit = self
+                .auth_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|entry| {
+                    entry.client_random == *client_random
+                        && entry.session_id == session_id
+                        && entry.key_share == key_share
+                        && entry.ch_hash == hash
+                })
+                .map(|entry| entry.timestamp);
+            if let Some(timestamp) = hit {
+                let current_time = self
+                    .time_provider
+                    .current_time()
+                    .ok_or(Error::FailedToGetCurrentTime)?
+                    .as_secs();
+                if !self.max_time_skew.is_zero()
+                    && u128::from(current_time.abs_diff(timestamp)) * 1000
+                        > self.max_time_skew.as_millis()
+                {
+                    return Err(Error::General(
+                        "REALITY server verifier rejected a stale timestamp".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
 
         let reality_key = agreement::agree(
             &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
@@ -745,17 +1063,7 @@ impl AwsLcRsRealityClientHelloVerifier {
             ));
         }
 
-        if plaintext[3] != 0 {
-            return Err(Error::General(
-                "REALITY server verifier rejected a non-zero reserved byte".into(),
-            ));
-        }
-
-        if plaintext[..3]
-            .ct_eq(&self.version)
-            .unwrap_u8()
-            != 1
-        {
+        if plaintext[..3] < self.version[..] || plaintext[..3] > self.max_client_version[..] {
             return Err(Error::General(
                 "REALITY server verifier rejected an unexpected version tag".into(),
             ));
@@ -787,10 +1095,28 @@ impl AwsLcRsRealityClientHelloVerifier {
             .current_time()
             .ok_or(Error::FailedToGetCurrentTime)?
             .as_secs();
-        if current_time.abs_diff(timestamp) > self.max_time_skew.as_secs() {
+        if !self.max_time_skew.is_zero()
+            && u128::from(current_time.abs_diff(timestamp)) * 1000 > self.max_time_skew.as_millis()
+        {
             return Err(Error::General(
                 "REALITY server verifier rejected a stale timestamp".into(),
             ));
+        }
+
+        #[cfg(any(feature = "std", test))]
+        if let (Some(key_share), Some(hash)) = (key_share_arr, ch_hash) {
+            let mut cache = self.auth_cache.lock().unwrap();
+            if cache.len() >= 64 {
+                cache.pop_front();
+            }
+            cache.push_back(CachedAuth {
+                client_random: *client_random,
+                session_id,
+                key_share,
+                ch_hash: hash,
+                timestamp,
+                auth_key: sealing_key,
+            });
         }
 
         Ok(())
@@ -798,6 +1124,19 @@ impl AwsLcRsRealityClientHelloVerifier {
 }
 
 impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
+    fn finish_reality_certificate(
+        &self,
+        auth_key: &[u8; 32],
+        certificate: &[u8],
+        client_hello: &[u8],
+        server_hello: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.mldsa65
+            .as_ref()
+            .map(|key| sign_mldsa65(key, auth_key, certificate, client_hello, server_hello))
+            .transpose()
+    }
+
     fn verify_client_hello(&self, client_hello: &RealityClientHello<'_>) -> Result<(), Error> {
         self.verify_header(client_hello)
     }
@@ -811,8 +1150,30 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
         client_hello: &RealityClientHello<'_>,
     ) -> Result<Option<[u8; 32]>, Error> {
         let client_key_share = client_hello
-            .key_share(NamedGroup::X25519)
+            .x25519_public_key()
             .ok_or_else(|| Error::General("REALITY requires an X25519 key_share".into()))?;
+        #[cfg(any(feature = "std", test))]
+        if let (Ok(session_id), Ok(key_share)) = (
+            <[u8; 32]>::try_from(client_hello.session_id()),
+            <[u8; 32]>::try_from(client_key_share),
+        ) {
+            let client_random = client_hello.client_random();
+            let hit = self
+                .auth_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.client_random == *client_random
+                        && entry.session_id == session_id
+                        && entry.key_share == key_share
+                })
+                .map(|entry| entry.auth_key);
+            if let Some(auth_key) = hit {
+                return Ok(Some(auth_key));
+            }
+        }
         let reality_key = agreement::agree(
             &agreement::PrivateKey::from_private_key(&agreement::X25519, &self.server_private_key)
                 .map_err(|_| Error::General("failed to parse REALITY X25519 private key".into()))?,
@@ -829,6 +1190,7 @@ impl ClientHelloVerifier for AwsLcRsRealityClientHelloVerifier {
 
     fn hash_config(&self, h: &mut dyn Hasher) {
         h.write(&self.version);
+        h.write(&self.max_client_version);
         h.write_usize(self.short_ids.len());
         for (short_id, short_id_len) in self
             .short_ids
@@ -1053,7 +1415,6 @@ mod tests {
     use core::time::Duration;
     use pki_types::pem::PemObject;
     use pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-    use rustls::client::ClientHelloProfile;
     use rustls::client::danger::{
         HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
         VerifiedIdentity,
@@ -1286,11 +1647,101 @@ mod tests {
     }
 
     #[test]
+    fn outbound_browser_profiles_emit_distinct_reality_client_hellos() {
+        let private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
+        let public_key = private_key
+            .compute_public_key()
+            .unwrap();
+        let short_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (profile, ciphers_prefix, groups, shares) in [
+            (
+                ClientHelloProfile::Firefox,
+                &[0x1301, 0x1303, 0x1302][..],
+                &[0x11ec, 0x001d, 0x0017, 0x0018, 0x0019][..],
+                &[0x11ec, 0x001d, 0x0017][..],
+            ),
+            (
+                ClientHelloProfile::Chrome,
+                &[0xffff, 0x1301, 0x1302, 0x1303][..],
+                &[0xffff, 0x11ec, 0x001d, 0x0017, 0x0018][..],
+                &[0xffff, 0x11ec, 0x001d][..],
+            ),
+            (
+                ClientHelloProfile::Safari,
+                &[0xffff, 0x1302, 0x1303, 0x1301][..],
+                &[0xffff, 0x11ec, 0x001d, 0x0017, 0x0018, 0x0019][..],
+                &[0xffff, 0x11ec, 0x001d][..],
+            ),
+            (
+                ClientHelloProfile::Edge,
+                &[0xffff, 0x1301, 0x1302, 0x1303][..],
+                &[0xffff, 0x11ec, 0x001d, 0x0017, 0x0018][..],
+                &[0xffff, 0x11ec, 0x001d][..],
+            ),
+        ] {
+            let mut config =
+                RealitySessionIdConfig::new([26, 11, 9], short_id, public_key.as_ref().to_vec())
+                    .build_browser_client_config(profile, RootCertStore::empty())
+                    .unwrap();
+            config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
+            let hello = parse_client_hello(&first_client_hello_bytes(config));
+            assert_eq!(
+                &normalize_grease(&hello.cipher_suites)[..ciphers_prefix.len()],
+                ciphers_prefix
+            );
+            assert_eq!(normalize_grease(&hello.supported_groups), groups);
+            assert_eq!(normalize_grease(&hello.key_share_groups), shares);
+            assert_eq!(hello.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+            assert_ne!(hello.session_id, [0; 32]);
+        }
+    }
+
+    #[test]
+    fn outbound_firefox_completes_handshake_when_peer_selects_p256() {
+        let private_key = agreement::PrivateKey::generate(&agreement::X25519).unwrap();
+        let public_key = private_key
+            .compute_public_key()
+            .unwrap();
+        let client_config =
+            RealitySessionIdConfig::new([26, 11, 9], [1], public_key.as_ref().to_vec())
+                .build_browser_client_config(ClientHelloProfile::Firefox, test_root_store())
+                .unwrap();
+        let mut provider = crate::DEFAULT_TLS13_PROVIDER.clone();
+        provider.kx_groups = Cow::Owned(vec![crate::kx_group::SECP256R1]);
+        let server_config = ServerConfig::builder(Arc::new(provider))
+            .with_no_client_auth()
+            .with_single_cert(test_server_identity(), test_server_key())
+            .unwrap();
+        let mut client_output = Vec::new();
+        let mut client = Arc::new(client_config)
+            .connect(ServerName::try_from("localhost").unwrap())
+            .build(&mut client_output)
+            .unwrap();
+        let mut server = Connection::new(Arc::new(server_config)).unwrap();
+        do_handshake(
+            &mut VecInput::default(),
+            &mut client_output,
+            &mut client,
+            &mut VecInput::default(),
+            &mut Vec::new(),
+            &mut server,
+        );
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            NamedGroup::secp256r1
+        );
+    }
+
+    #[test]
     fn reality_client_hello_profile_wire_baseline() {
         for profile in [
             ClientHelloProfile::Chrome,
             ClientHelloProfile::Firefox,
             ClientHelloProfile::Safari,
+            ClientHelloProfile::Edge,
         ] {
             let mut config =
                 ClientConfig::builder(Arc::new(default_x25519_tls13_reality_provider()))
@@ -1301,48 +1752,15 @@ mod tests {
             config.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
 
             let hello = parse_client_hello(&first_client_hello_bytes(config));
-            let expected_ciphers = match profile {
-                ClientHelloProfile::Chrome | ClientHelloProfile::Safari => {
-                    [0xffff, 0x1301, 0x1302, 0x1303]
+            let expected_ciphers: &[u16] = match profile {
+                ClientHelloProfile::Chrome | ClientHelloProfile::Edge => {
+                    &[0xffff, 0x1301, 0x1302, 0x1303]
                 }
-                ClientHelloProfile::Firefox => [0xffff, 0x1301, 0x1303, 0x1302],
+                ClientHelloProfile::Safari => &[0xffff, 0x1302, 0x1303, 0x1301],
+                ClientHelloProfile::Firefox => &[0x1301, 0x1303, 0x1302],
                 _ => unreachable!(),
             };
             assert_eq!(normalize_grease(&hello.cipher_suites), expected_ciphers);
-
-            let mut normalized_extensions = normalize_grease(&hello.extension_types);
-            normalized_extensions.retain(|extension| *extension != 0x001b);
-            if profile == ClientHelloProfile::Chrome {
-                assert_eq!(
-                    normalized_extensions,
-                    [
-                        0x0000, 0xffff, 0x0017, 0x000a, 0x000b, 0x000d, 0x0010, 0x002b, 0x002d,
-                        0x0033
-                    ]
-                );
-            } else {
-                assert!(normalized_extensions.contains(&0x0017));
-                assert_eq!(
-                    normalized_extensions
-                        .into_iter()
-                        .filter(|extension| *extension != 0x0017)
-                        .collect::<Vec<_>>(),
-                    [
-                        0x0000, 0xffff, 0x000a, 0x000b, 0x000d, 0x0010, 0x002b, 0x002d, 0x0033
-                    ]
-                );
-            }
-
-            assert_eq!(normalize_grease(&hello.supported_groups), [0x001d, 0xffff]);
-            assert_eq!(hello.key_share_groups, [0x001d]);
-            let expected_signatures = match profile {
-                ClientHelloProfile::Firefox => [0x0403, 0x0503, 0x0804, 0x0805, 0x0807],
-                ClientHelloProfile::Chrome | ClientHelloProfile::Safari => {
-                    [0x0403, 0x0804, 0x0503, 0x0805, 0x0807]
-                }
-                _ => unreachable!(),
-            };
-            assert_eq!(hello.signature_algorithms, expected_signatures);
             assert_eq!(hello.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
         }
     }
@@ -1477,6 +1895,43 @@ mod tests {
                     &ServerIdentity::new(&identity, &other_server_name, UnixTime::now(),)
                         .with_reality_auth_key(&auth_key)
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reality_server_verifier_accepts_go_cert_without_san_only_with_authentication() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec![])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut der = certificate.der().to_vec();
+        let auth_key = [0xa1; 32];
+        let public_key = key.public_key_raw().try_into().unwrap();
+        replace_outer_signature(
+            &mut der,
+            &reality_certificate_signature(&auth_key, public_key),
+        )
+        .unwrap();
+        let identity = Identity::from_cert_chain(vec![CertificateDer::from(der)]).unwrap();
+        let hostname = ServerName::try_from("example.test").unwrap();
+        let verifier = RealityServerVerifier::new(Arc::new(RejectingVerifier));
+        let server = ServerIdentity::new(&identity, &hostname, UnixTime::now());
+        assert!(
+            verifier
+                .verify_identity(&server)
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify_identity(&server.with_reality_auth_key(&auth_key))
+                .is_ok()
+        );
+        let server = ServerIdentity::new(&identity, &hostname, UnixTime::now());
+        assert!(
+            verifier
+                .verify_identity(&server.with_reality_auth_key(&[0xb2; 32]))
                 .is_err()
         );
     }

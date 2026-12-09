@@ -28,6 +28,24 @@ impl Connection<ServerSide, Tcp> {
         Self::for_server(config, ServerExtensionsInput::default(), Tcp)
     }
 
+    /// Reproduce the record layout of the REALITY target. Call this together
+    /// with [`Self::set_reality_server_hello_template`].
+    pub fn set_reality_record_shape(
+        &mut self,
+        shape: super::RealityRecordShape,
+    ) -> Result<(), Error> {
+        match &mut self.state {
+            Ok(ServerState::ClientHello(state)) => {
+                state.reality_record_shape = Some(shape);
+                Ok(())
+            }
+            Ok(_) => Err(Error::General(
+                "REALITY record shape must be set before ClientHello processing".into(),
+            )),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
     /// Use a target ServerHello as the template for this connection's REALITY handshake.
     ///
     /// `server_hello` must be one encoded TLS ServerHello handshake message, without its record
@@ -73,6 +91,9 @@ impl<T: Transport> Connection<ServerSide, T> {
         common
             .send
             .set_max_fragment_size(config.max_fragment_size)?;
+        if config.client_hello_verifier.is_some() {
+            common.recv.allow_reality_ccs();
+        }
         let protocol = transport.protocol();
         Ok(Self {
             state: Ok(Box::new(ExpectClientHello::new(

@@ -129,6 +129,11 @@ impl ActiveKeyExchange for ActiveHybrid {
         &self.combined_pub_key
     }
 
+    fn extract_reality_key(&self, server_pub_key: &[u8]) -> Option<Vec<u8>> {
+        self.classical
+            .extract_reality_key(server_pub_key)
+    }
+
     fn group(&self) -> NamedGroup {
         self.name
     }

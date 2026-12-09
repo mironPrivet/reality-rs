@@ -123,6 +123,8 @@ pub struct ServerIdentity<'a, 'b> {
     pub now: UnixTime,
     /// AuthKey for the current REALITY handshake, if one was generated.
     pub reality_auth_key: Option<&'b [u8; 32]>,
+    /// Raw ClientHello and ServerHello handshake messages for REALITY ML-DSA-65 verification.
+    pub reality_hellos: Option<(&'b [u8], &'b [u8])>,
 }
 
 impl<'a, 'b> ServerIdentity<'a, 'b> {
@@ -134,12 +136,19 @@ impl<'a, 'b> ServerIdentity<'a, 'b> {
             ocsp_response: &[],
             now,
             reality_auth_key: None,
+            reality_hellos: None,
         }
     }
 
     /// Attach the connection-scoped REALITY AuthKey to this identity.
     pub fn with_reality_auth_key(mut self, auth_key: &'b [u8; 32]) -> Self {
         self.reality_auth_key = Some(auth_key);
+        self
+    }
+
+    /// Attach the ClientHello and ServerHello handshake bytes for REALITY verification.
+    pub fn with_reality_hellos(mut self, client_hello: &'b [u8], server_hello: &'b [u8]) -> Self {
+        self.reality_hellos = Some((client_hello, server_hello));
         self
     }
 }

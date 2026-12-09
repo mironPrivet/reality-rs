@@ -10,6 +10,7 @@ use super::{
     Connection, ConnectionOutputs, DataKind, Encrypter, MessageIter, MessageIterMode, ReceivePath,
     SendOutput, SendPath, SideData, Tcp, TlsInputBuffer,
 };
+use crate::enums::ContentType;
 use crate::client::ClientSide;
 use crate::common_state::UnborrowedPayload;
 use crate::crypto::cipher::OutboundPlain;
@@ -535,6 +536,17 @@ impl<'a> SendAdapter<'a> {
 }
 
 impl SendOutput for SendAdapter<'_> {
+    fn send_shaped(
+        &mut self,
+        _content: &[u8],
+        _inner: ContentType,
+        _record_len: usize,
+        _wrong_thread_tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        // Shaped records are only produced during the handshake.
+        Err(Error::Unreachable("shaped record on a split connection"))
+    }
+
     fn negotiated_version(&mut self, version: ProtocolVersion) {
         self.as_locked(false)
             .send

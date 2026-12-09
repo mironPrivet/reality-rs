@@ -1309,8 +1309,10 @@ mod tests {
             extensions: Box::new(ClientExtensions {
                 server_name: Some(ServerNamePayload::from(&public_name())),
                 supported_versions: Some(SupportedProtocolVersions {
+                    grease: None,
                     tls13: true,
                     tls12: false,
+                    legacy_tls10_11: false,
                 }),
                 ..Default::default()
             }),

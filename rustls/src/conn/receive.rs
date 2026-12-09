@@ -439,6 +439,12 @@ impl ReceivePath {
         }))
     }
 
+    /// Go REALITY tolerates this many useless records during its handshake, and
+    /// a path observer can count them.
+    pub(crate) fn allow_reality_ccs(&mut self) {
+        self.temper_counters.allowed_middlebox_ccs = 32;
+    }
+
     fn drop_tls13_ccs(&mut self, record: &Record<&'_ [u8]>) -> Result<bool, Error> {
         if self.may_receive_application_data
             || !matches!(self.negotiated_version, Some(ProtocolVersion::TLSv1_3))
@@ -704,6 +710,17 @@ impl<'a, 'm, Send: SendOutput + 'a> Output<'m> for CaptureAppData<'a, '_, 'm, Se
                 .send
                 .send_msg(m, must_encrypt, self.tls),
         }
+    }
+
+    fn send_shaped(
+        &mut self,
+        content: &[u8],
+        inner: ContentType,
+        record_len: usize,
+    ) -> Result<(), Error> {
+        self.other
+            .send
+            .send_shaped(content, inner, record_len, self.tls)
     }
 
     fn quic(&mut self) -> Option<&mut dyn QuicOutput> {

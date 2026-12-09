@@ -128,6 +128,41 @@ impl SendPath {
 }
 
 impl SendOutput for SendPath {
+    fn send_shaped(
+        &mut self,
+        content: &[u8],
+        inner: ContentType,
+        record_len: usize,
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let EncryptionState::Encrypting(encrypting) = &mut self.encrypt_state else {
+            return Err(Error::EncryptError);
+        };
+        // Record header, inner content type and AEAD tag of a TLS 1.3 record.
+        const OVERHEAD: usize = 5 + 1 + 16;
+        let padding = record_len
+            .checked_sub(content.len() + OVERHEAD)
+            .ok_or_else(|| Error::General("REALITY target record is too short".into()))?;
+        let mut payload = content.to_vec();
+        // TLS 1.3 padding is zeros after the inner content type, so write the
+        // real type into the payload and let the sealed type byte be a zero.
+        let typ = if padding == 0 {
+            inner
+        } else {
+            payload.extend_from_slice(&inner.to_array());
+            payload.resize(content.len() + padding, 0);
+            ContentType(0)
+        };
+        encrypting.key_update_remote.write(tls);
+        let record = Record::new(
+            typ,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            OutboundPlain::Single(&payload),
+        );
+        encrypting.encrypt_records(core::iter::once(record), tls)?;
+        Ok(())
+    }
+
     fn negotiated_version(&mut self, version: ProtocolVersion) {
         self.negotiated_version = Some(version);
     }
@@ -459,6 +494,15 @@ impl KeyUpdateRemote {
 }
 
 pub(crate) trait SendOutput {
+    /// Send one TLS 1.3 record of exactly `record_len` wire bytes.
+    fn send_shaped(
+        &mut self,
+        content: &[u8],
+        inner: ContentType,
+        record_len: usize,
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error>;
+
     fn negotiated_version(&mut self, version: ProtocolVersion);
 
     fn queue_requested_key_update(&mut self) -> Result<(), Error>;

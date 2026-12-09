@@ -114,6 +114,7 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
             mut hello,
             mut session_key,
             reality_auth_key,
+            reality_client_hello,
             protocol,
             ..
         } = st.input;
@@ -127,7 +128,11 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
         };
 
         // We always send a key share when TLS 1.3 is enabled.
-        let our_key_share = st.offered_key_share.unwrap();
+        let our_key_share = st
+            .additional_key_share
+            .filter(|share| share.share.group() == their_key_share.group)
+            .or(st.offered_key_share)
+            .unwrap();
         let our_key_share = KeyExchangeChoice::new(&config, output, our_key_share, their_key_share)
             .map_err(|_| PeerMisbehaved::WrongGroupForKeyShare)?;
 
@@ -269,11 +274,22 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
             },
         ));
 
+        let reality_server_hello = if reality_auth_key.is_some() {
+            match &input.message.payload {
+                MessagePayload::Handshake { encoded, .. } => Some(encoded.bytes().to_vec()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Box::new(ExpectEncryptedExtensions {
             hs: HandshakeState {
                 config,
                 session_key,
                 reality_auth_key,
+                reality_client_hello,
+                reality_server_hello,
                 randoms,
                 transcript,
                 key_schedule,
@@ -1193,17 +1209,24 @@ struct AwaitServerIdentityVerification {
 
 impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
     fn presented_identity(&self) -> Result<ServerIdentity<'static, '_>, Error> {
-        let identity = ServerIdentity {
+        let mut identity = ServerIdentity {
             identity: &self.peer_identity,
             server_name: &self.hs.session_key.server_name,
             ocsp_response: &self.ocsp_response,
             now: self.hs.config.current_time()?,
             reality_auth_key: None,
+            reality_hellos: None,
         };
-        Ok(match self.hs.reality_auth_key.as_ref() {
-            Some(auth_key) => identity.with_reality_auth_key(auth_key),
-            None => identity,
-        })
+        if let Some(auth_key) = self.hs.reality_auth_key.as_ref() {
+            identity = identity.with_reality_auth_key(auth_key);
+        }
+        if let (Some(ch), Some(sh)) = (
+            self.hs.reality_client_hello.as_deref(),
+            self.hs.reality_server_hello.as_deref(),
+        ) {
+            identity = identity.with_reality_hellos(ch, sh);
+        }
+        Ok(identity)
     }
 
     fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error> {
@@ -1539,6 +1562,8 @@ struct HandshakeState {
     config: Arc<ClientConfig>,
     session_key: ClientSessionKey<'static>,
     reality_auth_key: Option<[u8; 32]>,
+    reality_client_hello: Option<Vec<u8>>,
+    reality_server_hello: Option<Vec<u8>>,
     randoms: ConnectionRandoms,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,

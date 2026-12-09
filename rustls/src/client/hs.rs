@@ -10,17 +10,19 @@ use pki_types::ServerName;
 use super::config::{ClientHelloCallbackContext, ClientSessionKey, Tls12Resumption};
 use super::ech::{EchMode, EchState, EchStatus};
 use super::{
-    ClientHelloDetails, ClientSessionCommon, ClientSide, Retrieved, Tls12Session, Tls13Session,
-    tls13,
+    ClientHelloDetails, ClientHelloProfile, ClientSessionCommon, ClientSide, Retrieved,
+    Tls12Session, Tls13Session, tls13,
 };
 use crate::check::inappropriate_handshake_message;
 use crate::common_state::{EarlyDataEvent, Event, Output, OutputEvent, Protocol};
 use crate::conn::{Input, State, StateMachine, VerifySidePeerIdentity};
 use crate::crypto::cipher::{EncodableVersion, Payload};
+use crate::crypto::hpke::{HpkeAead, HpkeKdf, HpkeSymmetricCipherSuite};
 use crate::crypto::kx::{KeyExchangeAlgorithm, NamedGroup, StartedKeyExchange, SupportedKxGroup};
-use crate::crypto::{CipherSuite, CryptoProvider, rand};
+use crate::crypto::{CipherSuite, CryptoProvider, SignatureScheme, rand};
 use crate::enums::{
-    ApplicationProtocol, CertificateType, ContentType, HandshakeType, ProtocolVersion,
+    ApplicationProtocol, CertificateCompressionAlgorithm, CertificateType, ContentType,
+    HandshakeType, ProtocolVersion,
 };
 use crate::error::{ApiMisuse, Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHashBuffer;
@@ -28,10 +30,10 @@ use crate::kernel::KernelState;
 use crate::msgs::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, Codec, Compression, EncryptedClientHello,
-    ExtensionType, HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, KeyShareEntry,
-    Message, MessagePayload, PskKeyExchangeModes, Random, Reader, ServerHelloPayload,
-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
-    TransportParameters,
+    EncryptedClientHelloOuter, ExtensionType, HandshakeMessagePayload, HandshakePayload,
+    HelloRetryRequest, KeyShareEntry, Message, MessagePayload, PskKeyExchangeModes, Random, Reader,
+    ServerHelloPayload, ServerNamePayload, SessionId, SupportedEcPointFormats,
+    SupportedProtocolVersions, TransportParameters,
 };
 use crate::sealed::Sealed;
 use crate::suites::{PartiallyExtractedSecrets, Suite, SupportedCipherSuite};
@@ -123,6 +125,7 @@ pub(crate) struct ExpectServerHello {
     // If this is `None` then we do not support early data.
     pub(super) early_data_key_schedule: Option<(KeyScheduleEarlyClient, bool)>,
     pub(super) offered_key_share: Option<GroupAndKeyShare>,
+    pub(super) additional_key_share: Option<GroupAndKeyShare>,
     pub(super) suite: Option<SupportedCipherSuite>,
     pub(super) ech_state: Option<EchState>,
     pub(super) ech_status: EchStatus,
@@ -308,7 +311,14 @@ impl ExpectServerHelloOrHelloRetryRequest {
                 .as_hybrid_checked(&config.provider().kx_groups, ProtocolVersion::TLSv1_3)
                 .map(|(hybrid, _)| hybrid.component().0);
 
-            if req_group == offered_key_share.share.group() || Some(req_group) == offered_hybrid {
+            if req_group == offered_key_share.share.group()
+                || Some(req_group) == offered_hybrid
+                || self
+                    .next
+                    .additional_key_share
+                    .as_ref()
+                    .is_some_and(|share| req_group == share.share.group())
+            {
                 return Err(PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup.into());
             }
         }
@@ -457,6 +467,7 @@ pub(crate) struct ClientHelloInput {
     pub(super) session_key: ClientSessionKey<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
     pub(super) reality_auth_key: Option<[u8; 32]>,
+    pub(super) reality_client_hello: Option<Vec<u8>>,
 }
 
 impl ClientHelloInput {
@@ -525,6 +536,7 @@ impl ClientHelloInput {
             session_key,
             prev_ech_ext: None,
             reality_auth_key: None,
+            reality_client_hello: None,
         })
     }
 
@@ -583,6 +595,44 @@ fn grease_value(secure_random: &dyn crate::crypto::SecureRandom) -> Result<u16, 
     Ok(nibble * 0x1010 + 0x0a0a)
 }
 
+fn browser_grease_ech(
+    provider: &CryptoProvider,
+    payload_len: usize,
+    aead_id: Option<HpkeAead>,
+) -> Result<EncryptedClientHello, Error> {
+    let x25519 = provider
+        .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+        .ok_or(Error::Unreachable("GREASE ECH requires X25519"))?
+        .start()?
+        .into_single();
+    let mut header = [0u8; 2];
+    let mut payload = vec![0u8; payload_len];
+    provider
+        .secure_random
+        .fill(&mut header)?;
+    provider
+        .secure_random
+        .fill(&mut payload)?;
+
+    let aead = aead_id.unwrap_or_else(|| {
+        if header[1] & 1 == 0 {
+            HpkeAead::AES_128_GCM
+        } else {
+            HpkeAead::CHACHA20_POLY_1305
+        }
+    });
+
+    Ok(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
+        config_id: header[0],
+        cipher_suite: HpkeSymmetricCipherSuite {
+            kdf_id: HpkeKdf::HKDF_SHA256,
+            aead_id: aead,
+        },
+        enc: x25519.pub_key().to_vec().into(),
+        payload: payload.into(),
+    }))
+}
+
 fn emit_client_hello_for_retry(
     mut transcript_buffer: HandshakeHashBuffer,
     retryreq: Option<&HelloRetryRequest>,
@@ -600,26 +650,68 @@ fn emit_client_hello_for_retry(
         .uses_grease()
         .then(|| grease_value(config.provider().secure_random))
         .transpose()?;
+    let profile = config.client_hello_profile;
+    let is_browser = profile != ClientHelloProfile::Default;
+    let firefox_profile = matches!(
+        profile,
+        ClientHelloProfile::Firefox
+            | ClientHelloProfile::XrayFirefox
+            | ClientHelloProfile::Firefox120
+    );
+    let chromium_profile = matches!(
+        profile,
+        ClientHelloProfile::Chrome
+            | ClientHelloProfile::Edge
+            | ClientHelloProfile::XrayChrome
+            | ClientHelloProfile::Chrome120
+            | ClientHelloProfile::Edge85
+    );
+    let safari_profile = matches!(
+        profile,
+        ClientHelloProfile::Safari | ClientHelloProfile::Safari16 | ClientHelloProfile::Ios14
+    );
+    let grease_profile = chromium_profile || safari_profile;
+    let reality_browser_hello =
+        config.client_hello_callback().is_some() && retryreq.is_none() && !input.protocol.is_quic();
+    let multi_grease = grease_profile && retryreq.is_none() && !input.protocol.is_quic();
+    let grease_group = if multi_grease {
+        Some(grease_value(config.provider().secure_random)?)
+    } else {
+        grease
+    };
+    let grease_cipher = if multi_grease {
+        Some(grease_value(config.provider().secure_random)?)
+    } else {
+        grease
+    };
     // Defense in depth: the ECH state should be None if ECH is disabled based on config
     // builder semantics.
     let forbids_tls12 = input.protocol.is_quic() || ech_state.is_some();
 
     let supported_versions = SupportedProtocolVersions {
+        grease: if multi_grease {
+            Some(ProtocolVersion(grease_value(
+                config.provider().secure_random,
+            )?))
+        } else {
+            None
+        },
         tls13: config.supports_version(ProtocolVersion::TLSv1_3, input.protocol),
         tls12: config.supports_version(ProtocolVersion::TLSv1_2, input.protocol) && !forbids_tls12,
+        legacy_tls10_11: false,
     };
 
     // should be unreachable thanks to config builder
     assert!(supported_versions.any(|_| true));
 
     let mut exts = Box::new(ClientExtensions {
-        certificate_status_request: match config
+        certificate_status_request: (config
             .verifier()
             .request_ocsp_response()
-        {
-            true => Some(CertificateStatusRequest::build_ocsp()),
-            false => None,
-        },
+            || config
+                .client_hello_profile
+                .sends_renegotiation_info())
+        .then(CertificateStatusRequest::build_ocsp),
         // offer groups which are usable for any offered version
         named_groups: Some(
             match config
@@ -637,21 +729,33 @@ fn emit_client_hello_for_retry(
                             .then_some(named_group)
                     })
                     .collect(),
-                preferred => preferred
-                    .iter()
-                    .filter(|named_group| {
-                        config
-                            .provider()
-                            .kx_groups
-                            .iter()
-                            .any(|skxg| {
-                                skxg.name() == **named_group
-                                    && supported_versions.any(|v| named_group.usable_for_version(v))
-                            })
-                    })
-                    .copied()
-                    .chain(grease.map(NamedGroup))
-                    .collect(),
+                preferred => {
+                    let supported = preferred
+                        .iter()
+                        .copied()
+                        .filter(|named_group| {
+                            config
+                                .provider()
+                                .kx_groups
+                                .iter()
+                                .any(|skxg| {
+                                    skxg.name() == *named_group
+                                        && supported_versions
+                                            .any(|v| named_group.usable_for_version(v))
+                                })
+                        });
+                    if grease_profile {
+                        grease_group
+                            .map(NamedGroup)
+                            .into_iter()
+                            .chain(supported)
+                            .collect()
+                    } else {
+                        supported
+                            .chain(grease.map(NamedGroup))
+                            .collect()
+                    }
+                }
             },
         ),
         signature_schemes: Some(
@@ -685,6 +789,13 @@ fn emit_client_hello_for_retry(
         .uses_grease()
     {
         exts.grease_extension = Some(ExtensionType(grease.expect("GREASE value is present")));
+    }
+
+    if config
+        .client_hello_profile
+        .sends_renegotiation_info()
+    {
+        exts.renegotiation_info = Some(Vec::new().into());
     }
 
     if config
@@ -735,6 +846,7 @@ fn emit_client_hello_for_retry(
         (None, false) => None,
     };
 
+    let mut additional_key_share = None;
     if let Some(GroupAndKeyShare { share, .. }) = &key_share {
         debug_assert!(supported_versions.tls13);
         let mut shares = vec![KeyShareEntry::new(share.group(), share.pub_key())];
@@ -755,6 +867,28 @@ fn emit_client_hello_for_retry(
             }
         }
 
+        if reality_browser_hello
+            && firefox_profile
+            && let Some(group) = config
+                .provider()
+                .find_kx_group(NamedGroup::secp256r1, ProtocolVersion::TLSv1_3)
+            && !shares
+                .iter()
+                .any(|share| share.group == NamedGroup::secp256r1)
+        {
+            let extra_share = GroupAndKeyShare::new(group)?;
+            shares.push(KeyShareEntry::new(
+                extra_share.share.group(),
+                extra_share.share.pub_key(),
+            ));
+            additional_key_share = Some(extra_share);
+        }
+
+        // After a HelloRetryRequest only the requested share may be offered.
+        if grease_profile && retryreq.is_none() {
+            let grease_group = NamedGroup(grease_group.expect("GREASE value is present"));
+            shares.insert(0, KeyShareEntry::new(grease_group, &[0]));
+        }
         exts.key_shares = Some(shares);
     }
 
@@ -836,6 +970,152 @@ fn emit_client_hello_for_retry(
         _ => (None, false),
     };
 
+    if is_browser
+        && profile != ClientHelloProfile::Firefox120
+        && retryreq.is_none()
+        && !input.protocol.is_quic()
+    {
+        exts.sct_request = Some(());
+    }
+    if grease_profile && retryreq.is_none() && !input.protocol.is_quic() {
+        if chromium_profile {
+            exts.session_ticket
+                .get_or_insert(ClientSessionTicket::Request);
+        }
+        let first = grease.expect("GREASE-enabled profile sends GREASE");
+        let mut second = grease_value(config.provider().secure_random)?;
+        if second == first {
+            second ^= 0x1010;
+        }
+        exts.grease_extension_tail = Some(ExtensionType(second));
+    }
+    if reality_browser_hello {
+        if chromium_profile {
+            exts.supported_versions = Some(SupportedProtocolVersions {
+                tls12: true,
+                legacy_tls10_11: profile == ClientHelloProfile::Edge85,
+                ..supported_versions
+            });
+            exts.certificate_compression_algorithms =
+                Some(vec![CertificateCompressionAlgorithm::Brotli]);
+            // ALPS: advertise h2 settings when h2 is offered in ALPN (not in Edge85).
+            if profile != ClientHelloProfile::Edge85
+                && exts
+                    .protocols
+                    .as_ref()
+                    .is_some_and(|alpn| alpn.iter().any(|p| p.as_ref() == b"h2"))
+            {
+                let alps_payload = Payload::new(vec![0x00, 0x03, 0x02, b'h', b'2']);
+                if profile == ClientHelloProfile::Chrome120 {
+                    exts.application_settings_legacy = Some(alps_payload);
+                } else {
+                    exts.application_settings = Some(alps_payload);
+                }
+            }
+            let mut sigs = Vec::with_capacity(12);
+            if profile == ClientHelloProfile::Chrome {
+                sigs.push(SignatureScheme(grease_value(
+                    config.provider().secure_random,
+                )?));
+            }
+            if matches!(
+                profile,
+                ClientHelloProfile::Chrome
+                    | ClientHelloProfile::Edge
+                    | ClientHelloProfile::XrayChrome
+            ) {
+                sigs.extend([0x0904, 0x0905, 0x0906].into_iter().map(SignatureScheme));
+            }
+            sigs.extend(
+                [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
+                    .into_iter()
+                    .map(SignatureScheme),
+            );
+            exts.signature_schemes = Some(sigs);
+        } else if safari_profile {
+            exts.supported_versions = Some(SupportedProtocolVersions {
+                tls12: true,
+                legacy_tls10_11: matches!(
+                    profile,
+                    ClientHelloProfile::Safari16 | ClientHelloProfile::Ios14
+                ),
+                ..supported_versions
+            });
+            let mut groups = vec![NamedGroup(grease_group.expect("Safari sends GREASE"))];
+            if profile.offers_mlkem() {
+                groups.push(NamedGroup(0x11ec));
+            }
+            groups.extend([0x001d, 0x0017, 0x0018, 0x0019].into_iter().map(NamedGroup));
+            exts.named_groups = Some(groups);
+            exts.signature_schemes = Some(if profile == ClientHelloProfile::Safari {
+                [
+                    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+                ]
+                .into_iter()
+                .map(SignatureScheme)
+                .collect()
+            } else {
+                [
+                    0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601,
+                    0x0201,
+                ]
+                .into_iter()
+                .map(SignatureScheme)
+                .collect()
+            });
+            if profile != ClientHelloProfile::Ios14 {
+                exts.certificate_compression_algorithms =
+                    Some(vec![CertificateCompressionAlgorithm::Zlib]);
+            }
+        } else if firefox_profile {
+            // Keep the REALITY engine TLS 1.3-only; do not enable TLS 1.2, legacy
+            // groups, SHA-1 verification, delegated credentials or decompression here.
+            exts.supported_versions = Some(SupportedProtocolVersions {
+                tls12: true,
+                ..supported_versions
+            });
+            let mut groups = Vec::with_capacity(7);
+            if profile.offers_mlkem() {
+                groups.push(NamedGroup(0x11ec));
+            }
+            groups.extend([0x001d, 0x0017, 0x0018, 0x0019].into_iter().map(NamedGroup));
+            if matches!(
+                profile,
+                ClientHelloProfile::XrayFirefox | ClientHelloProfile::Firefox120
+            ) {
+                groups.extend([0x0100, 0x0101].into_iter().map(NamedGroup));
+            }
+            exts.named_groups = Some(groups);
+            if profile != ClientHelloProfile::XrayFirefox {
+                exts.session_ticket
+                    .get_or_insert(ClientSessionTicket::Request);
+            }
+            exts.signature_schemes = Some(
+                [
+                    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203,
+                    0x0201,
+                ]
+                .into_iter()
+                .map(SignatureScheme)
+                .collect(),
+            );
+            exts.delegated_credentials = Some(
+                [0x0403, 0x0503, 0x0603, 0x0203]
+                    .into_iter()
+                    .map(SignatureScheme)
+                    .collect(),
+            );
+            if profile != ClientHelloProfile::Firefox120 {
+                exts.certificate_compression_algorithms = Some(vec![
+                    CertificateCompressionAlgorithm::Zlib,
+                    CertificateCompressionAlgorithm::Brotli,
+                    CertificateCompressionAlgorithm::Zstd,
+                ]);
+            }
+            exts.record_size_limit = Some(0x4001);
+        }
+    }
+
     exts.set_extension_order(
         config
             .client_hello_profile
@@ -874,12 +1154,79 @@ fn emit_client_hello_for_retry(
         .client_hello_profile
         .uses_grease()
     {
-        cipher_suites.insert(0, CipherSuite(grease.expect("GREASE value is present")));
+        cipher_suites.insert(
+            0,
+            CipherSuite(grease_cipher.expect("GREASE value is present")),
+        );
     }
 
-    if supported_versions.tls12 {
+    if supported_versions.tls12
+        && !config
+            .client_hello_profile
+            .sends_renegotiation_info()
+    {
         // We don't do renegotiation at all, in fact.
         cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+    }
+
+    if reality_browser_hello && profile == ClientHelloProfile::Firefox {
+        // Live Firefox 161.0.1: 15-suite wire list.
+        cipher_suites.extend(
+            [
+                0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014, 0x009c, 0x009d,
+                0x002f, 0x0035,
+            ]
+            .into_iter()
+            .map(CipherSuite),
+        );
+    } else if reality_browser_hello && profile == ClientHelloProfile::XrayFirefox {
+        // Xray Firefox 148: 9-suite wire list.
+        cipher_suites.extend(
+            [0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030]
+                .into_iter()
+                .map(CipherSuite),
+        );
+    } else if reality_browser_hello && profile == ClientHelloProfile::Firefox120 {
+        // Legacy Firefox 120: 17-suite wire list.
+        cipher_suites.extend(
+            [
+                0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013, 0xc014,
+                0x009c, 0x009d, 0x002f, 0x0035,
+            ]
+            .into_iter()
+            .map(CipherSuite),
+        );
+    } else if reality_browser_hello && chromium_profile {
+        // Chrome / Chromium / Edge 16-suite wire list.
+        cipher_suites.extend(
+            [
+                0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d,
+                0x002f, 0x0035,
+            ]
+            .into_iter()
+            .map(CipherSuite),
+        );
+    } else if reality_browser_hello && profile == ClientHelloProfile::Ios14 {
+        // Legacy iOS 14: 27-suite wire list.
+        cipher_suites.extend(
+            [
+                0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024, 0xc023, 0xc00a, 0xc009,
+                0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f,
+                0xc008, 0xc012, 0x000a,
+            ]
+            .into_iter()
+            .map(CipherSuite),
+        );
+    } else if reality_browser_hello && safari_profile {
+        // Safari 27.2 / Safari 16.0: 21-suite wire list.
+        cipher_suites.extend(
+            [
+                0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014, 0xc013,
+                0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+            ]
+            .into_iter()
+            .map(CipherSuite),
+        );
     }
 
     let mut chp_payload = ClientHelloPayload {
@@ -891,7 +1238,7 @@ fn emit_client_hello_for_retry(
         extensions: exts,
     };
 
-    let ech_grease_ext = config
+    let mut ech_grease_ext = config
         .ech_mode
         .as_ref()
         .and_then(|mode| match mode {
@@ -902,6 +1249,40 @@ fn emit_client_hello_for_retry(
             )),
             _ => None,
         });
+
+    if config.ech_mode.is_none() && retryreq.is_none() && !input.protocol.is_quic() {
+        if matches!(
+            profile,
+            ClientHelloProfile::XrayChrome | ClientHelloProfile::Chrome120
+        ) {
+            // XrayChrome / Chrome120: AEAD=AES_128_GCM (0x0001), random payload_len from [144, 176, 208, 240].
+            const XRAY_CHROME_ECH_LENS: [usize; 4] = [144, 176, 208, 240];
+            let mut pick = [0u8; 1];
+            config
+                .provider()
+                .secure_random
+                .fill(&mut pick)?;
+            let payload_len = XRAY_CHROME_ECH_LENS[(pick[0] as usize) & 3];
+            ech_grease_ext = Some(browser_grease_ech(
+                config.provider(),
+                payload_len,
+                Some(HpkeAead::AES_128_GCM),
+            ));
+        } else if chromium_profile && profile != ClientHelloProfile::Edge85 {
+            // Live Chrome / Edge: AEAD=AES_128_GCM (0x0001), payload_len=176.
+            ech_grease_ext = Some(browser_grease_ech(
+                config.provider(),
+                176,
+                Some(HpkeAead::AES_128_GCM),
+            ));
+        } else if profile == ClientHelloProfile::Firefox {
+            // Live Firefox 161.0.1: random AEAD (AES_128_GCM or CHACHA20_POLY_1305), payload_len=240.
+            ech_grease_ext = Some(browser_grease_ech(config.provider(), 240, None));
+        } else if firefox_profile {
+            // Xray Firefox 148 / Firefox 120: random AEAD (AES_128_GCM or CHACHA20_POLY_1305), payload_len=239.
+            ech_grease_ext = Some(browser_grease_ech(config.provider(), 239, None));
+        }
+    }
 
     match (ech_status, &mut ech_state) {
         // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
@@ -940,6 +1321,17 @@ fn emit_client_hello_for_retry(
             }
         }
         _ => {}
+    }
+
+    // BoringSSL-style Padding extension (0x0015) for GREASE browser profiles:
+    // pad the handshake message (4-byte header + ClientHello payload) to 512 bytes
+    // whenever its unpadded length falls in 256..512.
+    if grease_profile && retryreq.is_none() && !input.protocol.is_quic() {
+        let unpadded = 4 + chp_payload.get_encoding().len();
+        if (0x100..0x200).contains(&unpadded) {
+            let pad_len = (0x200 - unpadded).saturating_sub(4).max(1);
+            chp_payload.padding = Some(Payload::new(vec![0u8; pad_len]));
+        }
     }
 
     // Note what extensions we sent.
@@ -1035,6 +1427,12 @@ fn emit_client_hello_for_retry(
         tls13::emit_fake_ccs(&mut input.sent_tls13_fake_ccs, output)?;
     }
 
+    if input.reality_auth_key.is_some()
+        && let MessagePayload::Handshake { encoded, .. } = &ch.payload
+    {
+        input.reality_client_hello = Some(encoded.bytes().to_vec());
+    }
+
     trace!("Sending ClientHello {ch:#?}");
 
     transcript_buffer.add_message(&ch);
@@ -1080,6 +1478,7 @@ fn emit_client_hello_for_retry(
         transcript_buffer,
         early_data_key_schedule,
         offered_key_share: key_share,
+        additional_key_share,
         suite,
         ech_state,
         ech_status,

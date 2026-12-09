@@ -1,3 +1,4 @@
+use crate::enums::ContentType;
 use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -495,6 +496,19 @@ impl From<Box<ChooseConfig>> for ServerState {
     }
 }
 
+/// The cipher suite and key share group a ServerHello handshake message selected.
+fn server_hello_choices(message: &[u8]) -> Result<(CipherSuite, NamedGroup), Error> {
+    let parsed = MessagePayload::new(ContentType::Handshake, ProtocolVersion::TLSv1_2, message)?;
+    if let MessagePayload::Handshake { parsed, .. } = parsed {
+        if let HandshakePayload::ServerHello(hello) = &parsed.0 {
+            if let Some(share) = &hello.key_share {
+                return Ok((hello.cipher_suite, share.group));
+            }
+        }
+    }
+    Err(Error::General("unusable REALITY ServerHello template".into()))
+}
+
 pub(crate) struct ExpectClientHello {
     pub(super) config: Arc<ServerConfig>,
     pub(super) protocol: Protocol,
@@ -507,6 +521,8 @@ pub(crate) struct ExpectClientHello {
     pub(super) previous_hello: Option<PreviousClientHello>,
     pub(super) send_tickets: usize,
     pub(super) reality_server_hello_template: Option<Vec<u8>>,
+    pub(super) reality_record_shape: Option<super::RealityRecordShape>,
+    pub(super) reality_auth_key: Option<[u8; 32]>,
 }
 
 impl ExpectClientHello {
@@ -534,6 +550,8 @@ impl ExpectClientHello {
             previous_hello: None,
             send_tickets: 0,
             reality_server_hello_template: None,
+            reality_record_shape: None,
+            reality_auth_key: None,
         }
     }
 
@@ -575,7 +593,7 @@ impl ExpectClientHello {
     }
 
     fn with_version<T: Suite + 'static>(
-        self,
+        mut self,
         input: ClientHelloInput<'_>,
         output: &mut dyn Output<'_>,
     ) -> Result<ServerState, Error>
@@ -635,6 +653,8 @@ impl ExpectClientHello {
             sig_schemes.retain(SignatureScheme::supported_in_tls13);
         }
 
+        self.reality_auth_key = reality_auth_key;
+
         // Choose a certificate.
         let credentials = self
             .config
@@ -664,7 +684,7 @@ impl ExpectClientHello {
         self.sni = sni;
         let suites = <CryptoProvider as Borrow<[&'static T]>>::borrow(&self.config.provider);
 
-        let (suite, skxg) = self.choose_suite_and_kx_group(
+        let (mut suite, mut skxg) = self.choose_suite_and_kx_group(
             suites,
             credentials.signer.scheme(),
             input
@@ -679,6 +699,35 @@ impl ExpectClientHello {
                 .unwrap_or_default(),
             &input.client_hello.cipher_suites,
         )?;
+
+        // A REALITY server answers with the target's suite and key exchange group.
+        if let Some(template) = &self.reality_server_hello_template {
+            let (target_suite, target_group) = server_hello_choices(template)?;
+            suite = *suites
+                .iter()
+                .find(|candidate| {
+                    candidate.suite() == target_suite
+                        && input
+                            .client_hello
+                            .cipher_suites
+                            .contains(&target_suite)
+                })
+                .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
+            skxg = self
+                .config
+                .provider
+                .find_kx_group(target_group, T::VERSION)
+                .filter(|_| {
+                    input
+                        .client_hello
+                        .key_shares
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|share| share.group == target_group)
+                })
+                .ok_or(PeerIncompatible::NoKxGroupsInCommon)?;
+        }
 
         // RFC 9846 section 4.2.4: the server must negotiate the same cipher suite it
         // named in its HelloRetryRequest

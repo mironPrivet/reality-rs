@@ -179,9 +179,33 @@ extension_struct! {
         ExtensionType::ExtendedMainSecret =>
             pub(crate) extended_main_secret_request: Option<()>,
 
+        /// Request signed certificate timestamps (RFC 6962).
+        ExtensionType::SCT =>
+            pub(crate) sct_request: Option<()>,
+
+        /// Record size advertised by the client (RFC 8449).
+        ExtensionType::RecordSizeLimit =>
+            pub(crate) record_size_limit: Option<u16>,
+
         /// Offered certificate compression methods (RFC 8879)
         ExtensionType::CompressCertificate =>
             pub(crate) certificate_compression_algorithms: Option<Vec<CertificateCompressionAlgorithm>>,
+
+        /// Delegated credential signature schemes (RFC 9345).
+        ExtensionType::DelegatedCredentials =>
+            pub(crate) delegated_credentials: Option<Vec<SignatureScheme>>,
+
+        /// Application-Layer Protocol Settings legacy codepoint (ALPS, 0x4469).
+        ExtensionType::ApplicationSettingsLegacy =>
+            pub(crate) application_settings_legacy: Option<Payload<'a>>,
+
+        /// Application-Layer Protocol Settings (ALPS, 0x44cd).
+        ExtensionType::ApplicationSettings =>
+            pub(crate) application_settings: Option<Payload<'a>>,
+
+        /// ClientHello padding extension (RFC 7685, 0x0015).
+        ExtensionType::Padding =>
+            pub(crate) padding: Option<Payload<'a>>,
 
         /// Session ticket offer or request (RFC 5077)
         ExtensionType::SessionTicket =>
@@ -244,19 +268,23 @@ extension_struct! {
 
         /// The per-ClientHello GREASE extension type, when enabled.
         pub(crate) grease_extension: Option<ExtensionType>,
+
+        /// Browser profiles may send a second GREASE extension with a one-byte body.
+        pub(crate) grease_extension_tail: Option<ExtensionType>,
     }
 }
 
 impl ClientExtensions<'_> {
     pub(crate) fn set_extension_order(&mut self, preferred: &[ExtensionType]) {
         let mut used = self.collect_used();
-        if let Some(grease) = self.grease_extension {
-            used.push(grease);
-        }
+        used.extend(self.grease_extension);
+        used.extend(self.grease_extension_tail);
         self.contiguous_extensions = preferred
             .iter()
             .filter_map(|extension| {
-                if extension.is_grease() {
+                if *extension == ExtensionType::GREASE_TAIL {
+                    self.grease_extension_tail
+                } else if extension.is_grease() {
                     self.grease_extension
                 } else {
                     Some(*extension)
@@ -294,6 +322,13 @@ impl ClientExtensions<'_> {
             order_seed,
             contiguous_extensions,
             grease_extension,
+            grease_extension_tail,
+            sct_request,
+            record_size_limit,
+            delegated_credentials,
+            application_settings_legacy,
+            application_settings,
+            padding,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -326,11 +361,33 @@ impl ClientExtensions<'_> {
             order_seed,
             contiguous_extensions,
             grease_extension,
+            grease_extension_tail,
+            sct_request,
+            record_size_limit,
+            delegated_credentials,
+            application_settings_legacy: application_settings_legacy.map(|x| x.into_owned()),
+            application_settings: application_settings.map(|x| x.into_owned()),
+            padding: padding.map(|x| x.into_owned()),
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
-        let mut exts = self.order_insensitive_extensions_in_random_order();
+        let frame_grease = self.contiguous_extensions.is_empty()
+            && self.grease_extension.is_some()
+            && self.grease_extension_tail.is_some();
+        let mut exts = Vec::new();
+        if frame_grease {
+            if let Some(head) = self.grease_extension {
+                exts.push(head);
+            }
+        }
+        let mut middle = self.order_insensitive_extensions_in_random_order();
+        if frame_grease {
+            middle.retain(|ext| {
+                Some(*ext) != self.grease_extension && Some(*ext) != self.grease_extension_tail
+            });
+        }
+        exts.extend(middle);
         exts.extend(&self.contiguous_extensions);
 
         if self
@@ -341,6 +398,14 @@ impl ClientExtensions<'_> {
         }
         if self.encrypted_client_hello.is_some() {
             exts.push(ExtensionType::EncryptedClientHello);
+        }
+        if frame_grease {
+            if let Some(tail) = self.grease_extension_tail {
+                exts.push(tail);
+            }
+        }
+        if self.padding.is_some() {
+            exts.push(ExtensionType::Padding);
         }
         if self.preshared_key_offer.is_some() {
             exts.push(ExtensionType::PreSharedKey);
@@ -363,9 +428,8 @@ impl ClientExtensions<'_> {
     ///   are required to be last by the standard.
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
         let mut order = self.collect_used();
-        if let Some(grease) = self.grease_extension {
-            order.push(grease);
-        }
+        order.extend(self.grease_extension);
+        order.extend(self.grease_extension_tail);
 
         // Remove extensions which have specific order requirements.
         order.retain(|ext| {
@@ -374,6 +438,7 @@ impl ClientExtensions<'_> {
                 ExtensionType::PreSharedKey
                     | ExtensionType::EncryptedClientHello
                     | ExtensionType::EncryptedClientHelloOuterExtensions
+                    | ExtensionType::Padding
             ) || self.contiguous_extensions.contains(ext))
         });
 
@@ -399,6 +464,9 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
             if self.grease_extension == Some(item) {
                 item.encode(body.buf);
                 ().encode(LengthPrefixedBuffer::new(ListLength::U16, body.buf).buf);
+            } else if self.grease_extension_tail == Some(item) {
+                item.encode(body.buf);
+                0u8.encode(LengthPrefixedBuffer::new(ListLength::U16, body.buf).buf);
             } else {
                 self.encode_one(item, body.buf);
             }

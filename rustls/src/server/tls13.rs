@@ -12,6 +12,7 @@ use super::config::ServerConfig;
 use super::hs::{HandshakeHashOrBuffer, ServerState};
 use super::{CommonServerSessionValue, ServerSessionKey, ServerSessionValue};
 use crate::check::{inappropriate_handshake_message, inappropriate_message};
+use super::RealityRecordShape;
 use crate::common_state::{Event, HandshakeFlightTls13, HandshakeKind, Output, OutputEvent, Side};
 use crate::conn::kernel::KernelState;
 use crate::conn::{
@@ -124,6 +125,8 @@ mod client_hello {
                 return Err(PeerMisbehaved::OfferedDuplicateCertificateCompressions.into());
             }
 
+            // A shaped REALITY flight carries the plain Certificate, as Go REALITY does.
+            let record_shape = st.reality_record_shape.take();
             let cert_compressor = input
                 .client_hello
                 .certificate_compression_algorithms
@@ -256,7 +259,11 @@ mod client_hello {
             }
 
             let full_handshake = resuming.is_none();
+            let client_hello_bytes = st
+                .reality_auth_key
+                .map(|_| encoded_handshake(input.message));
             transcript.add_message(input.message);
+            let mut server_hello_bytes = Vec::new();
             let (key_schedule, early_exporter) = emit_server_hello(
                 &mut transcript,
                 &randoms,
@@ -269,7 +276,25 @@ mod client_hello {
                 &st.config,
                 st.reality_server_hello_template
                     .as_deref(),
+                &mut server_hello_bytes,
             )?;
+            let finished_certificate = match (
+                st.reality_auth_key,
+                &st.config.client_hello_verifier,
+                signer.identity.as_certificates().next(),
+            ) {
+                (Some(auth_key), Some(verifier), Some(certificate)) => verifier
+                    .finish_reality_certificate(
+                        &auth_key,
+                        certificate.as_ref(),
+                        client_hello_bytes
+                            .as_deref()
+                            .unwrap_or_default(),
+                        &server_hello_bytes,
+                    )?
+                    .map(pki_types::CertificateDer::from),
+                _ => None,
+            };
             if !st.previous_hello.is_some() && !st.protocol.is_quic() {
                 emit_fake_ccs(output)?;
             }
@@ -307,7 +332,11 @@ mod client_hello {
             let doing_client_auth = if full_handshake {
                 let client_auth = emit_certificate_req_tls13(&mut flight, &st.config)?;
 
-                if let Some(compressor) = cert_compressor {
+                // A compressed certificate is cached from the resolved identity,
+                // without REALITY's signature.
+                if let Some(compressor) = cert_compressor
+                    .filter(|_| record_shape.is_none() && finished_certificate.is_none())
+                {
                     emit_compressed_certificate_tls13(
                         &mut flight,
                         &st.config,
@@ -316,13 +345,22 @@ mod client_hello {
                         compressor,
                     );
                 } else {
-                    emit_certificate_tls13(
-                        &mut flight,
-                        CertificatePayloadTls13::new(
-                            signer.identity.as_certificates(),
-                            ocsp_response,
+                    match &finished_certificate {
+                        Some(certificate) => emit_certificate_tls13(
+                            &mut flight,
+                            CertificatePayloadTls13::new(
+                                core::iter::once(certificate.clone()),
+                                ocsp_response,
+                            ),
                         ),
-                    );
+                        None => emit_certificate_tls13(
+                            &mut flight,
+                            CertificatePayloadTls13::new(
+                                signer.identity.as_certificates(),
+                                ocsp_response,
+                            ),
+                        ),
+                    }
                 }
                 emit_certificate_verify_tls13(&mut flight, signer.signer)?;
                 client_auth
@@ -359,6 +397,7 @@ mod client_hello {
 
             let key_schedule_traffic = emit_finished_tls13(
                 flight,
+                record_shape.as_ref(),
                 &randoms,
                 output,
                 key_schedule,
@@ -538,6 +577,13 @@ mod client_hello {
         ConstantTimeEq::ct_eq(real_binder.as_ref(), binder).into()
     }
 
+    fn encoded_handshake(message: &Message<'_>) -> Vec<u8> {
+        match &message.payload {
+            MessagePayload::Handshake { encoded, .. } => encoded.bytes().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
     fn emit_server_hello(
         transcript: &mut HandshakeHash,
         randoms: &ConnectionRandoms,
@@ -549,6 +595,7 @@ mod client_hello {
         proof: &HandshakeAlignedProof,
         config: &ServerConfig,
         reality_server_hello_template: Option<&[u8]>,
+        server_hello_bytes: &mut Vec<u8>,
     ) -> Result<(KeyScheduleHandshake, Option<Box<dyn Exporter>>), Error> {
         // Prepare key exchange; the caller already found the matching SupportedKxGroup
         let (share, kxgroup) = share_and_kxgroup;
@@ -597,6 +644,7 @@ mod client_hello {
         let client_hello_hash = transcript.hash_given(&[]);
 
         trace!("sending server hello {sh:?}");
+        *server_hello_bytes = encoded_handshake(&sh);
         transcript.add_message(&sh);
         output.send_msg(sh, false)?;
 
@@ -921,6 +969,12 @@ mod client_hello {
             config,
         )?;
 
+        // Go REALITY sends nothing but ALPN here, and the message must fit the
+        // target's record.
+        if config.client_hello_verifier.is_some() {
+            extensions.server_name_ack = None;
+        }
+
         if hello.ticket_request.is_some() {
             extensions.ticket_request = Some(ServerTicketRequestHint {
                 expected_count: Ord::min(send_tickets, u8::MAX as usize) as u8,
@@ -1042,6 +1096,7 @@ mod client_hello {
 
     fn emit_finished_tls13(
         mut flight: HandshakeFlightTls13<'_>,
+        record_shape: Option<&RealityRecordShape>,
         randoms: &ConnectionRandoms,
         output: &mut dyn Output<'_>,
         key_schedule: KeyScheduleHandshake,
@@ -1057,7 +1112,10 @@ mod client_hello {
         trace!("sending finished {fin:?}");
         flight.add(fin);
         let hash_at_server_fin = flight.transcript.current_hash();
-        flight.finish(output)?;
+        match record_shape {
+            Some(shape) => flight.finish_shaped(&shape.encrypted, output)?,
+            None => flight.finish(output)?,
+        }
 
         // Now move to application data keys.  Read key change is deferred until
         // the Finish message is received & validated.
@@ -1072,6 +1130,10 @@ mod client_hello {
         );
 
         output.send().set_encrypter(encrypter);
+
+        if let Some(shape) = record_shape.filter(|shape| shape.ticket != 0) {
+            output.send_shaped(&[], ContentType::ApplicationData, shape.ticket)?;
+        }
 
         if let (Some(quic), Some(update)) = (output.quic(), quic_secrets) {
             quic.traffic_secrets(update);
